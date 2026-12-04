@@ -7,6 +7,8 @@ import {
   deriveContextType,
   descendantOrSame,
   replacePathPrefix,
+  resolveNoteRemotePath,
+  toNoteRemotePath,
 } from './paths';
 import { slugTitle } from './filename';
 
@@ -17,7 +19,9 @@ export interface ExternalFileNoteInput {
   documentType: DocumentType;
   originalFilename: string;
   provider: string;
+  /** Relative to the remote root (see toNoteRemotePath). */
   remotePath: string;
+  /** Relative to the remote root; empty for the root itself. */
   remoteFolder: string;
   shareLink: string;
   size: number;
@@ -55,7 +59,7 @@ updated: ${input.date}
 
 Stored outside the vault.
 
-Storage folder: \`${input.remoteFolder}\`
+${storageFolderLine(input.remoteFolder)}
 
 ## Open
 
@@ -82,15 +86,28 @@ export function updateExternalFileTextForFolderRename(
   contextTypes: string[],
 ): string {
   const fm = parseFrontmatter(text);
-  const oldStorage = fm.storage_folder || '';
-  const oldRemote = fm.remote_path || fm.proton_path || '';
-  const affected = descendantOrSame(oldStorage, oldPath) || descendantOrSame(oldRemote, oldPath);
+  const storedRemote = fm.remote_path || fm.proton_path || '';
+  const oldStorage = 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot) : '';
+  const oldRemote = storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot) : '';
+  const affected = (oldStorage && descendantOrSame(oldStorage, oldPath)) || (oldRemote && descendantOrSame(oldRemote, oldPath));
   if (!affected) return text;
 
-  const replaced = replacePathPrefix(text, oldPath, newPath);
-  const newStorage = oldStorage ? replacePathPrefix(oldStorage, oldPath, newPath) : '';
+  // Full paths anywhere in the note (older notes, links in the body) are rewritten in place.
+  let replaced = replacePathPrefix(text, oldPath, newPath);
+  // The body's storage folder line holds a relative path in newer notes.
+  const oldRel = toNoteRemotePath(oldPath, remoteRoot);
+  const newRel = toNoteRemotePath(newPath, remoteRoot);
+  replaced = replaced.replace(/^Storage folder: `([^`]*)`$/m, (line, value: string) => (
+    oldRel && descendantOrSame(value, oldRel) ? storageFolderLine(newRel + value.slice(oldRel.length)) : line
+  ));
+
+  const newStorage = oldStorage ? movedPath(oldStorage, oldPath, newPath) : '';
+  const newRemote = oldRemote ? movedPath(oldRemote, oldPath, newPath) : '';
   const updates = {
     updated: { value: today },
+    ...(oldStorage ? { storage_folder: { value: toNoteRemotePath(newStorage, remoteRoot), quote: true } } : {}),
+    ...(fm.remote_path ? { remote_path: { value: toNoteRemotePath(newRemote, remoteRoot), quote: true } } : {}),
+    ...(!fm.remote_path && fm.proton_path ? { proton_path: { value: toNoteRemotePath(newRemote, remoteRoot), quote: true } } : {}),
     ...(newStorage ? {
       context_type: { value: deriveContextType(newStorage, remoteRoot, contextTypes) },
       context_name: { value: deriveContextName(newStorage, remoteRoot), quote: true },
@@ -99,15 +116,27 @@ export function updateExternalFileTextForFolderRename(
   return setFrontmatterFields(replaced, updates);
 }
 
+function movedPath(fullPath: string, oldPath: string, newPath: string): string {
+  return descendantOrSame(fullPath, oldPath) ? newPath + fullPath.slice(oldPath.length) : fullPath;
+}
+
+function storageFolderLine(relativeFolder: string): string {
+  return relativeFolder ? `Storage folder: \`${relativeFolder}\`` : 'Storage folder: top folder';
+}
+
 export function markExternalFileTextMissing(
   text: string,
   folderOrFilePath: string,
   today: string,
   reason = 'External file not found',
+  remoteRoot = '',
 ): string {
   const fm = parseFrontmatter(text);
-  const affected = descendantOrSame(fm.storage_folder || '', folderOrFilePath) ||
-    descendantOrSame(fm.remote_path || fm.proton_path || '', folderOrFilePath);
+  const storedRemote = fm.remote_path || fm.proton_path || '';
+  const storage = 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot) : '';
+  const remote = storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot) : '';
+  const affected = (storage && descendantOrSame(storage, folderOrFilePath)) ||
+    (remote && descendantOrSame(remote, folderOrFilePath));
   if (!affected) return text;
   return setFrontmatterFields(text, {
     status: { value: 'missing' },

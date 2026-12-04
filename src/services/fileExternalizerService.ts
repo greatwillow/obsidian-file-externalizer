@@ -8,7 +8,15 @@ import { normalizeDocumentType } from '../domain/documentType';
 import { buildExternalFileNote, externalFileNoteFolder, markExternalFileTextMissing, updateExternalFileTextForFolderRename } from '../domain/externalFileNote';
 import { defaultTitleForFile, normalizeUploadFilename, slugTitle } from '../domain/filename';
 import { parseFrontmatter } from '../domain/frontmatter';
-import { deriveContextName, deriveContextType, joinRemotePath, parentRemotePath, replacePathPrefix } from '../domain/paths';
+import {
+  deriveContextName,
+  deriveContextType,
+  joinRemotePath,
+  parentRemotePath,
+  replacePathPrefix,
+  resolveNoteRemotePath,
+  toNoteRemotePath,
+} from '../domain/paths';
 import { getVaultPath, uniqueMarkdownPath, vaultRelativePath } from '../platform/obsidianVault';
 import { isMissingRemotePathError, ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
 import { LoginResult, SetupStatus, StorageProvider } from '../providers/storageProvider';
@@ -28,6 +36,24 @@ export interface RegisterFileResult {
   notePath: string;
   remotePath: string;
   storageFolder: string;
+}
+
+export interface OpenExternalFileOptions {
+  /** Download again even when storage reports the same version as the cached copy. */
+  forceRefresh?: boolean;
+}
+
+export interface OpenExternalFileResult {
+  /** True when the cached copy was used without downloading. */
+  cacheHit: boolean;
+  /** Where an edited cached copy was moved before a newer version replaced it, if that happened. */
+  keptLocalCopy: string | null;
+  opened: string;
+  /** True when a cached copy existed but a newer version (or a forced refresh) replaced it. */
+  refreshed: boolean;
+  /** True when storage could not be reached to check for a newer version, so the cached copy was used. */
+  remoteCheckFailed: boolean;
+  remotePath: string;
 }
 
 export interface ValidationResult {
@@ -88,9 +114,9 @@ export class FileExternalizerService {
     const note = buildExternalFileNote({
       title,
       documentType,
-      remoteFolder,
       provider: this.settings.provider,
-      remotePath,
+      remoteFolder: toNoteRemotePath(remoteFolder, this.settings.remoteRoot),
+      remotePath: toNoteRemotePath(remotePath, this.settings.remoteRoot),
       shareLink: input.shareLink ? 'pending' : 'none',
       originalFilename: path.basename(localFile),
       uploadFilename,
@@ -109,38 +135,77 @@ export class FileExternalizerService {
     };
   }
 
-  async openExternalFile(note: TFile, open = true): Promise<{ cacheHit: boolean; opened: string; remotePath: string }> {
+  /**
+   * Opens a note's file from the cache, downloading it first when it is not cached or when storage
+   * has a newer version. A cached copy that was edited locally is moved aside, never overwritten.
+   */
+  async openExternalFile(note: TFile, open = true, options: OpenExternalFileOptions = {}): Promise<OpenExternalFileResult> {
     const vaultPath = getVaultPath(this.app);
     const text = await this.app.vault.read(note);
     const fm = parseFrontmatter(text);
-    const remotePath = fm.remote_path || fm.proton_path;
-    if (!remotePath) throw new Error('Active note has no remote_path property.');
+    const storedPath = fm.remote_path || fm.proton_path;
+    if (!storedPath) throw new Error('Active note has no remote_path property.');
+    const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
 
     const cache = this.cache(vaultPath);
     const cachePath = cache.cachePathForRemote(remotePath);
-    const cacheHit = fs.existsSync(cachePath);
+    const result: OpenExternalFileResult = {
+      cacheHit: false,
+      keptLocalCopy: null,
+      opened: cachePath,
+      refreshed: false,
+      remoteCheckFailed: false,
+      remotePath,
+    };
 
-    if (!cacheHit) {
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      const tempDir = fs.mkdtempSync(path.join(cache.cacheRoot(), '.download-'));
+    if (fs.existsSync(cachePath)) {
+      const entry = cache.readIndex()[remotePath];
+      let remoteTime: string | null = null;
       try {
-        const downloaded = await this.provider.downloadFile(remotePath, tempDir);
-        fs.renameSync(downloaded.path, cachePath);
-        const info = await this.provider.stat(remotePath);
-        const index = cache.readIndex();
-        index[remotePath] = {
-          cachePath: path.relative(vaultPath, cachePath),
-          remoteTime: info.modifiedTime,
-          cachedAt: new Date().toISOString(),
-        };
-        cache.writeIndex(index);
-      } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
+        remoteTime = (await this.provider.stat(remotePath)).modifiedTime;
+      } catch (error) {
+        if (options.forceRefresh) throw error;
+        // Offline, signed out, or the file is gone from storage: the cached copy is still useful.
+        console.warn(`Could not check ${remotePath} for a newer version:`, error);
+        result.remoteCheckFailed = true;
       }
+
+      const stale = remoteTime !== null && (options.forceRefresh || !entry || !sameTime(entry.remoteTime, remoteTime));
+      if (!stale) {
+        result.cacheHit = true;
+        if (open) openFile(cachePath);
+        return result;
+      }
+
+      if (!entry || editedSinceCached(cachePath, entry.cachedAt)) {
+        result.keptLocalCopy = moveAside(cachePath);
+      }
+      result.refreshed = true;
     }
 
+    await this.downloadToCache(cache, vaultPath, remotePath, cachePath);
     if (open) openFile(cachePath);
-    return { opened: cachePath, cacheHit, remotePath };
+    return result;
+  }
+
+  private async downloadToCache(cache: CacheService, vaultPath: string, remotePath: string, cachePath: string): Promise<void> {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tempDir = fs.mkdtempSync(path.join(cache.cacheRoot(), '.download-'));
+    try {
+      const downloaded = await this.provider.downloadFile(remotePath, tempDir);
+      const info = await this.provider.stat(remotePath);
+      fs.rmSync(cachePath, { force: true });
+      fs.renameSync(downloaded.path, cachePath);
+      const index = cache.readIndex();
+      index[remotePath] = {
+        cachePath: path.relative(vaultPath, cachePath),
+        remoteTime: info.modifiedTime,
+        cachedAt: new Date().toISOString(),
+      };
+      cache.writeIndex(index);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 
   async renameFolder(oldPath: string, newName: string): Promise<number> {
@@ -162,11 +227,17 @@ export class FileExternalizerService {
     let changed = 0;
     for (const file of this.app.vault.getMarkdownFiles()) {
       const text = await this.app.vault.read(file);
-      if (!text.includes(oldPath)) continue;
       const fm = parseFrontmatter(text);
-      const updated = fm.type === 'external-file'
-        ? updateExternalFileTextForFolderRename(text, oldPath, newPath, today, this.settings.remoteRoot, this.settings.contextTypes)
-        : replacePathPrefix(text, oldPath, newPath);
+      // External-file notes may hold paths relative to the remote root, so they are checked even
+      // when the full path does not appear in their text.
+      let updated: string;
+      if (fm.type === 'external-file') {
+        updated = updateExternalFileTextForFolderRename(text, oldPath, newPath, today, this.settings.remoteRoot, this.settings.contextTypes);
+      } else if (text.includes(oldPath)) {
+        updated = replacePathPrefix(text, oldPath, newPath);
+      } else {
+        continue;
+      }
       if (updated !== text) {
         await this.app.vault.modify(file, updated);
         changed += 1;
@@ -180,8 +251,9 @@ export class FileExternalizerService {
     let changed = 0;
     for (const file of this.app.vault.getMarkdownFiles()) {
       const text = await this.app.vault.read(file);
-      if (!text.includes(folderPath)) continue;
-      const updated = markExternalFileTextMissing(text, folderPath, today, 'External storage folder moved to trash');
+      const updated = markExternalFileTextMissing(
+        text, folderPath, today, 'External storage folder moved to trash', this.settings.remoteRoot,
+      );
       if (updated !== text) {
         await this.app.vault.modify(file, updated);
         changed += 1;
@@ -200,8 +272,9 @@ export class FileExternalizerService {
     for (const file of this.app.vault.getMarkdownFiles()) {
       const text = await this.app.vault.read(file);
       const fm = parseFrontmatter(text);
-      const remotePath = fm.remote_path || fm.proton_path;
-      if (fm.type !== 'external-file' || !remotePath) continue;
+      const storedPath = fm.remote_path || fm.proton_path;
+      if (fm.type !== 'external-file' || !storedPath) continue;
+      const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
       try {
         await this.provider.stat(remotePath);
         found += 1;
@@ -212,7 +285,9 @@ export class FileExternalizerService {
           continue;
         }
         missing += 1;
-        const updated = markExternalFileTextMissing(text, remotePath, today, 'External file not found during validation');
+        const updated = markExternalFileTextMissing(
+          text, remotePath, today, 'External file not found during validation', this.settings.remoteRoot,
+        );
         if (updated !== text) {
           await this.app.vault.modify(file, updated);
           changed += 1;
@@ -235,6 +310,32 @@ export class FileExternalizerService {
   private cache(vaultPath: string): CacheService {
     return new CacheService(vaultPath, this.settings.cacheFolder, this.settings.remoteRoot);
   }
+}
+
+/** Compares two modified times, allowing for providers that round to the second. */
+function sameTime(a: string, b: string): boolean {
+  const left = Date.parse(a);
+  const right = Date.parse(b);
+  if (Number.isNaN(left) || Number.isNaN(right)) return a === b;
+  return Math.abs(left - right) < 1000;
+}
+
+/** True when the cached file changed after it was downloaded, meaning someone edited it locally. */
+function editedSinceCached(cachePath: string, cachedAt: string): boolean {
+  const cachedAtMs = Date.parse(cachedAt);
+  if (Number.isNaN(cachedAtMs)) return true;
+  return fs.statSync(cachePath).mtimeMs > cachedAtMs + 2000;
+}
+
+/** Renames a file to "<name> (local copy YYYY-MM-DD HHmm).<ext>" next to it and returns the new path. */
+function moveAside(filePath: string): string {
+  const ext = path.extname(filePath);
+  const base = filePath.slice(0, filePath.length - ext.length);
+  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '');
+  let target = `${base} (local copy ${stamp})${ext}`;
+  for (let n = 2; fs.existsSync(target); n += 1) target = `${base} (local copy ${stamp} ${n})${ext}`;
+  fs.renameSync(filePath, target);
+  return target;
 }
 
 function openFile(filePath: string): void {

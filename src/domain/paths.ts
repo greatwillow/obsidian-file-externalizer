@@ -48,6 +48,32 @@ export function replacePathPrefix(text: string, oldPath: string, newPath: string
   return String(text || '').replace(pattern, () => newPath);
 }
 
+/**
+ * The path a note stores: relative to the remote root, so a note reads the same on every computer
+ * even when each person reaches the shared storage through a different root.
+ * A path outside the root is kept whole.
+ */
+export function toNoteRemotePath(fullPath: string, remoteRoot: string): string {
+  const value = String(fullPath || '').trim().replace(/\/+$/g, '');
+  const root = remoteRoot.replace(/\/+$/g, '');
+  if (!root) return value;
+  if (value === root) return '';
+  if (value.startsWith(`${root}/`)) return value.slice(root.length + 1);
+  return value;
+}
+
+/**
+ * The full path for a path read from a note. Notes written before relative paths hold full paths
+ * (they start with `/` or with the root itself), which are used as they are.
+ */
+export function resolveNoteRemotePath(storedPath: string, remoteRoot: string): string {
+  const value = String(storedPath || '').trim().replace(/\/+$/g, '');
+  const root = remoteRoot.replace(/\/+$/g, '');
+  if (!root || value.startsWith('/') || descendantOrSame(value, root)) return value;
+  if (!value) return root;
+  return joinRemotePath(root, value);
+}
+
 export function relativeRemotePath(remotePath: string, remoteRoot: string): string {
   return normalizeRemoteFolder(remotePath, remoteRoot).slice(remoteRoot.length).replace(/^\//, '');
 }

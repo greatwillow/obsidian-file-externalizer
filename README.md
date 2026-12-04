@@ -74,10 +74,19 @@ The plugin ships with generic defaults. Each vault configures its own storage ro
 
 When you choose a file to register, the plugin guesses its document type from the extension (`.pdf` is Documents, `.png` is Images, `.mp4` is Media, `.zip` is Archives). It only picks a type the vault has configured, otherwise it picks Other, and you can always change it.
 
+## Sharing a vault with a team
+
+Notes travel with the vault (for example through git); the files themselves live in the shared storage.
+
+- **Paths in notes are relative to the remote root.** `remote_path` and `storage_folder` hold paths such as `Projects/Acme/plan.pdf`, so a note works on every computer even when people reach the shared storage through different roots. Notes written by earlier versions hold full paths; they keep working, and are switched to relative paths when a folder rename touches them.
+- **Opening a cached file checks for a newer version.** The plugin asks storage for the file's modified time and downloads again when it changed. If storage cannot be reached, the cached copy opens and a notice says so.
+- **Edits to cached files are not uploaded.** If a cached copy was edited and a newer version arrives, the edited copy is renamed to `<name> (local copy YYYY-MM-DD HHmm).<ext>` next to it instead of being overwritten.
+
 ## Commands
 
 - `File Externalizer: Register File`
 - `File Externalizer: Open External File`
+- `File Externalizer: Refresh External File`: download the latest version even if the cached copy looks current.
 - `File Externalizer: Validate External File Notes`
 - `File Externalizer: Check Setup`
 

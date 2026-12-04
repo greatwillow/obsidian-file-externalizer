@@ -215,7 +215,7 @@ test('folder rename into a new context updates context_type too', () => {
   ));
   assert.equal(fm.context_type, 'Areas');
   assert.equal(fm.context_name, 'Legal');
-  assert.equal(fm.remote_path, `${root}/Areas/Legal/a.pdf`);
+  assert.equal(fm.remote_path, 'Areas/Legal/a.pdf');
 });
 
 test('markExternalFileTextMissing matches a single file path and ignores unrelated notes', () => {

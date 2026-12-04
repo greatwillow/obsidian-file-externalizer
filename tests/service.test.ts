@@ -94,7 +94,8 @@ test('registerFile uploads, seeds the cache, and writes a note in the document-t
 
     const fm = parseFrontmatter(vault.text('External Files/Reference/Agreement- Draft.md'));
     assert.equal(fm.type, 'external-file');
-    assert.equal(fm.remote_path, result.remotePath);
+    assert.equal(fm.remote_path, 'Projects/Legal/Reference/Agreement.pdf');
+    assert.equal(fm.storage_folder, 'Projects/Legal/Reference');
     assert.equal(fm.document_type, 'reference');
     assert.equal(fm.context_type, 'Projects');
     assert.equal(fm.context_name, 'Legal');
@@ -200,7 +201,7 @@ test('renameFolder updates notes and cache but leaves sibling folders alone', as
     assert.equal(changed, 2);
 
     const a = parseFrontmatter(vault.text('A.md'));
-    assert.equal(a.remote_path, `${root}/Projects/Contracts/T1.pdf`);
+    assert.equal(a.remote_path, 'Projects/Contracts/T1.pdf');
     assert.equal(a.context_name, 'Contracts');
     assert.equal(parseFrontmatter(vault.text('B.md')).remote_path, sibling);
     assert.equal(

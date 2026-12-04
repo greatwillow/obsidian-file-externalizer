@@ -1,7 +1,7 @@
 import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
 import { findExternalFileNote } from './platform/obsidianVault';
-import { FileExternalizerService } from './services/fileExternalizerService';
+import { FileExternalizerService, OpenExternalFileResult } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
 import { FileExternalizerSettingTab } from './ui/settingsTab';
 
@@ -27,6 +27,12 @@ export default class FileExternalizerPlugin extends Plugin {
       id: 'open-external-file',
       name: 'Open External File',
       callback: () => { void this.openExternalFileCommand(); },
+    });
+
+    this.addCommand({
+      id: 'refresh-external-file',
+      name: 'Refresh External File',
+      callback: () => { void this.openExternalFileCommand(true); },
     });
 
     this.addCommand({
@@ -71,7 +77,7 @@ export default class FileExternalizerPlugin extends Plugin {
     new Notice(`File Externalizer setup needs attention.\n${failed.join('\n')}\nOpen Settings → File Externalizer to fix it.`, 10000);
   }
 
-  private async openExternalFileCommand(): Promise<void> {
+  private async openExternalFileCommand(forceRefresh = false): Promise<void> {
     if (!this.service) return;
     const noteFile = findExternalFileNote(this.app);
     if (!noteFile) {
@@ -79,16 +85,17 @@ export default class FileExternalizerPlugin extends Plugin {
       return;
     }
 
-    const progress = new Notice('Opening external file...', 0);
+    const commandName = forceRefresh ? 'Refresh External File' : 'Open External File';
+    const progress = new Notice(forceRefresh ? 'Downloading the latest version...' : 'Opening external file...', 0);
     await sleep(75);
     try {
-      const result = await this.service.openExternalFile(noteFile);
+      const result = await this.service.openExternalFile(noteFile, true, { forceRefresh });
       progress.hide();
-      new Notice(result.cacheHit ? 'Opened cached external file.' : 'Downloaded and opened external file.');
+      new Notice(openResultMessage(result), result.keptLocalCopy || result.remoteCheckFailed ? 10000 : undefined);
     } catch (error) {
       progress.hide();
-      new Notice('Open External File failed. See developer console.');
-      console.error('Open External File failed:', error);
+      new Notice(`${commandName} failed. See developer console.`);
+      console.error(`${commandName} failed:`, error);
     }
   }
 
@@ -106,6 +113,21 @@ export default class FileExternalizerPlugin extends Plugin {
       console.error('Validate External File Notes failed:', error);
     }
   }
+}
+
+function openResultMessage(result: OpenExternalFileResult): string {
+  if (result.remoteCheckFailed) {
+    return 'Opened the cached copy. Could not reach storage to check for a newer version.';
+  }
+  const lines = [
+    result.cacheHit ? 'Opened cached external file.'
+      : result.refreshed ? 'Downloaded the latest version and opened it.'
+        : 'Downloaded and opened external file.',
+  ];
+  if (result.keptLocalCopy) {
+    lines.push(`Your edited copy was kept as "${result.keptLocalCopy.split(/[\\/]/).pop()}". Edits to cached files are not uploaded.`);
+  }
+  return lines.join('\n');
 }
 
 function sleep(ms: number): Promise<void> {
