@@ -63,32 +63,30 @@ export function toNoteRemotePath(fullPath: string, remoteRoot: string): string {
 }
 
 /**
- * Whether a path read from a note is a full path, as notes written before relative paths hold.
- * A full path starts with `/`, or with the root when the root itself can't be mistaken for a folder name
- * (it starts with `/` or names a remote or drive, like `team:Files` or `C:`). Anything else is relative,
- * so with a root like `Shared`, the relative `Shared/plan.pdf` stays a file in `Shared/Shared`.
+ * The frontmatter field that marks a note's `remote_path` and `storage_folder` as relative to the remote root.
+ * Notes written before 0.4.0 don't have it: their paths are full paths and are used exactly as written.
+ * The marker, not the shape of a path, decides, so no root or folder name can make one look like the other.
  */
-function isFullNotePath(value: string, root: string): boolean {
-  if (value.startsWith('/')) return true;
-  if (!root || !(root.startsWith('/') || /^[^/]+:/.test(root))) return false;
-  return descendantOrSame(value, root);
+export const RELATIVE_PATHS_FIELD = 'paths_relative_to_remote_root';
+
+export function notePathsAreRelative(frontmatter: Record<string, string>): boolean {
+  return frontmatter[RELATIVE_PATHS_FIELD] === 'true';
 }
 
-/** True when a note's path is relative but this computer has no remote root to resolve it against. */
-export function needsRemoteRoot(storedPath: string, remoteRoot: string): boolean {
-  const value = String(storedPath || '').trim();
-  return !remoteRoot.replace(/\/+$/g, '') && !isFullNotePath(value, '');
+/** True when a note's paths are relative but this computer has no remote root to resolve them against. */
+export function needsRemoteRoot(relative: boolean, remoteRoot: string): boolean {
+  return relative && !remoteRoot.replace(/\/+$/g, '');
 }
 
 /**
- * The full path for a path read from a note. Full paths from older notes are used as they are.
+ * The full path for a path read from a note. A full path from an older note is used as it is.
  * A relative path can't be resolved without a remote root: then this returns an empty string,
  * and callers check needsRemoteRoot first when they need to tell the person.
  */
-export function resolveNoteRemotePath(storedPath: string, remoteRoot: string): string {
+export function resolveNoteRemotePath(storedPath: string, remoteRoot: string, relative: boolean): string {
   const value = String(storedPath || '').trim().replace(/\/+$/g, '');
+  if (!relative) return value;
   const root = remoteRoot.replace(/\/+$/g, '');
-  if (isFullNotePath(value, root)) return value;
   if (!root) return '';
   if (!value) return root;
   return joinRemotePath(root, value);
@@ -100,7 +98,8 @@ export function relativeRemotePath(remotePath: string, remoteRoot: string): stri
 
 export function safeRelativeRemotePath(remotePath: string, remoteRoot: string): string {
   const root = remoteRoot.replace(/\/+$/g, '');
-  const rootPattern = root ? new RegExp(`^${escapeRegExp(root)}/?`) : null;
+  // Only the root itself, not a sibling that shares its start (`/my-files/Team Archive` with root `/my-files/Team`).
+  const rootPattern = root ? new RegExp(`^${escapeRegExp(root)}(?=/|$)/?`) : null;
   return String(remotePath || '')
     .replace(rootPattern || /^/, '')
     .replace(/^\/+/, '')

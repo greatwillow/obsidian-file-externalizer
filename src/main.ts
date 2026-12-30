@@ -1,7 +1,7 @@
 import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
-import { findExternalFileNote } from './platform/obsidianVault';
-import { KEPT_EDITS_FOLDER } from './services/cacheService';
+import { relative } from 'node:path';
+import { findExternalFileNote, getVaultPath } from './platform/obsidianVault';
 import { FileExternalizerService, OpenExternalFileResult } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
 import { FileExternalizerSettingTab } from './ui/settingsTab';
@@ -93,7 +93,7 @@ export default class FileExternalizerPlugin extends Plugin {
       const result = await this.service.openExternalFile(noteFile, true, { forceRefresh });
       progress.hide();
       const important = result.keptLocalCopy || result.remoteCheckFailed || result.refreshFailed;
-      new Notice(openResultMessage(result, this.settings.cacheFolder), important ? 10000 : undefined);
+      new Notice(openResultMessage(result, getVaultPath(this.app)), important ? 10000 : undefined);
     } catch (error) {
       progress.hide();
       const message = error instanceof Error && error.message.startsWith('Set Remote root') ? error.message : 'See developer console.';
@@ -109,8 +109,8 @@ export default class FileExternalizerPlugin extends Plugin {
     try {
       const result = await this.service.validateExternalFileNotes();
       progress.hide();
-      const rootHint = result.errors && !this.settings.remoteRoot
-        ? '\nNotes with relative paths were skipped: set Remote root in Settings → File Externalizer.' : '';
+      const rootHint = result.needsRemoteRoot
+        ? `\n${result.needsRemoteRoot} notes with relative paths were skipped: set Remote root in Settings → File Externalizer.` : '';
       new Notice(`External-file validation complete: ${result.found} found, ${result.missing} missing, ${result.changed} notes updated${result.errors ? `, ${result.errors} errors skipped` : ''}.${rootHint}`);
     } catch (error) {
       progress.hide();
@@ -120,7 +120,7 @@ export default class FileExternalizerPlugin extends Plugin {
   }
 }
 
-function openResultMessage(result: OpenExternalFileResult, cacheFolder: string): string {
+function openResultMessage(result: OpenExternalFileResult, vaultPath: string): string {
   if (result.remoteMissing) {
     return 'The file is no longer in storage. Opened the cached copy.';
   }
@@ -136,7 +136,7 @@ function openResultMessage(result: OpenExternalFileResult, cacheFolder: string):
         : 'Downloaded and opened external file.',
   ];
   if (result.keptLocalCopy) {
-    lines.push(`Your edited copy was kept as "${result.keptLocalCopy.split(/[\\/]/).pop()}" in "${cacheFolder}/${KEPT_EDITS_FOLDER}". Edits to cached files are not uploaded.`);
+    lines.push(`Your edited copy was kept at "${relative(vaultPath, result.keptLocalCopy)}" in the vault folder. Edits to cached files are not uploaded.`);
   }
   return lines.join('\n');
 }

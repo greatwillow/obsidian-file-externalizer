@@ -93,12 +93,12 @@ flowchart TD
 
 Notes travel with the vault; the files themselves live in the shared storage, and each computer keeps its own cache of the files it opened.
 
-- **Set Remote root on every computer.** Paths in notes (`remote_path`, `storage_folder`) are relative to it, such as `Projects/Acme/plan.pdf`, so a note works for everyone even when each person reaches the shared storage through a different root. Without a root, notes with relative paths don't open, and validation skips them instead of marking them missing.
+- **Set Remote root on every computer.** Paths in notes (`remote_path`, `storage_folder`) are relative to it, such as `Projects/Acme/plan.pdf`, and the note says so with `paths_relative_to_remote_root: true`. A note then works for everyone even when each person reaches the shared storage through a different root. Without a root, notes with relative paths don't open, and validation skips them instead of marking them missing.
 - **Update everyone before anyone registers files.** Versions before 0.4.0 can't read relative paths, so a note registered with 0.4.0 doesn't open for a teammate still on 0.3.0.
-- **Notes from earlier versions hold full paths.** They open only on computers that reach storage through the same root as whoever registered them. A folder rename that touches one switches it to relative paths.
+- **Notes from earlier versions hold full paths** and have no `paths_relative_to_remote_root` line. Their paths are used exactly as written, so they open only on computers that reach storage through the same root as whoever registered them. A folder rename that touches one switches it to relative paths when both its paths are inside the root.
 - **Keep the cache out of the vault's sync.** The cache folder (set in Settings) holds downloaded files and the edited copies the plugin kept. Add it to the vault's `.gitignore`, or whatever your sync uses to leave files out, so files don't reach people who can't see them in storage.
 - **Opening a cached file checks for a newer version.** If storage can't be reached, or the download fails, the cached copy opens unchanged and a notice says why. If the file is gone from storage, the notice says that instead.
-- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in the cache folder, named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. Renaming or trashing a storage folder never touches `Kept edits`.
+- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in the cache folder, named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. A cached file the plugin can't prove unchanged (for example one cached by a version before 0.4.0) is kept too. Renaming or trashing a storage folder never touches `Kept edits`.
 
 ## Commands
 

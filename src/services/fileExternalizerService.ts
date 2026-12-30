@@ -5,7 +5,13 @@ import { spawnSync } from 'node:child_process';
 import { DEFAULT_SETTINGS, FileExternalizerSettings } from '../settings';
 import { DocumentType } from '../constants';
 import { normalizeDocumentType } from '../domain/documentType';
-import { buildExternalFileNote, externalFileNoteFolder, markExternalFileTextMissing, updateExternalFileTextForFolderRename } from '../domain/externalFileNote';
+import {
+  buildExternalFileNote,
+  externalFileNoteFolder,
+  markExternalFileTextMissing,
+  noteFullPaths,
+  updateExternalFileTextForFolderRename,
+} from '../domain/externalFileNote';
 import { defaultTitleForFile, normalizeUploadFilename, slugTitle } from '../domain/filename';
 import { parseFrontmatter } from '../domain/frontmatter';
 import {
@@ -14,12 +20,12 @@ import {
   joinRemotePath,
   parentRemotePath,
   needsRemoteRoot,
+  notePathsAreRelative,
   replacePathPrefix,
-  resolveNoteRemotePath,
   toNoteRemotePath,
 } from '../domain/paths';
 import { getVaultPath, uniqueMarkdownPath, vaultRelativePath } from '../platform/obsidianVault';
-import { isMissingRemotePathError, ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
+import { isAuthError, isMissingRemotePathError, ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
 import { LoginResult, SetupStatus, StorageProvider } from '../providers/storageProvider';
 import { CacheService } from './cacheService';
 
@@ -65,13 +71,17 @@ const REMOTE_ROOT_NEEDED = 'Set Remote root in Settings → File Externalizer fi
 
 export interface ValidationResult {
   changed: number;
+  /** Notes that couldn't be checked: storage errors, and notes counted in needsRemoteRoot. */
   errors: number;
   found: number;
   missing: number;
+  /** Notes with relative paths skipped because this computer has no remote root. */
+  needsRemoteRoot: number;
 }
 
 export class FileExternalizerService {
   readonly provider: StorageProvider;
+  private readonly inProgress = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly app: App,
@@ -105,6 +115,9 @@ export class FileExternalizerService {
     const documentType = normalizeDocumentType(input.documentType, this.settings.documentTypes);
     const remoteFolder = input.destinationFolder;
     const remotePath = joinRemotePath(remoteFolder, uploadFilename);
+    // Checked before uploading, so a cache path that can't be written never leaves a file in storage without a note.
+    const cache = this.cache(vaultPath);
+    cache.assertInsideCache(cache.cachePathForRemote(remotePath));
 
     const uploaded = await this.provider.uploadFile({
       localPath: localFile,
@@ -112,7 +125,7 @@ export class FileExternalizerService {
       remoteName: uploadFilename,
     });
 
-    this.cache(vaultPath).seedFromLocalFile(localFile, remotePath, uploaded.modifiedTime);
+    cache.seedFromLocalFile(localFile, remotePath, uploaded.modifiedTime);
 
     const noteFolder = externalFileNoteFolder(this.settings.externalNotesFolder, documentType, this.settings.documentTypes);
     await this.app.vault.createFolder(noteFolder).catch(() => undefined);
@@ -147,14 +160,28 @@ export class FileExternalizerService {
    * has a newer version. A cached copy that was edited locally is moved aside, never overwritten.
    */
   async openExternalFile(note: TFile, open = true, options: OpenExternalFileOptions = {}): Promise<OpenExternalFileResult> {
-    const vaultPath = getVaultPath(this.app);
     const text = await this.app.vault.read(note);
     const fm = parseFrontmatter(text);
-    const storedPath = fm.remote_path || fm.proton_path;
-    if (!storedPath) throw new Error('Active note has no remote_path property.');
-    if (needsRemoteRoot(storedPath, this.settings.remoteRoot)) throw new Error(REMOTE_ROOT_NEEDED);
-    const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
+    if (!(fm.remote_path || fm.proton_path)) throw new Error('Active note has no remote_path property.');
+    if (needsRemoteRoot(notePathsAreRelative(fm), this.settings.remoteRoot)) throw new Error(REMOTE_ROOT_NEEDED);
+    const remotePath = noteFullPaths(fm, this.settings.remoteRoot).remote;
+    // Opens of the same file run one after another, so one never mistakes the other's fresh download for an edit.
+    return this.oneAtATime(remotePath, () => this.openRemoteFile(remotePath, open, options));
+  }
 
+  private async oneAtATime<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.inProgress.get(key) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    this.inProgress.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.inProgress.get(key) === run) this.inProgress.delete(key);
+    }
+  }
+
+  private async openRemoteFile(remotePath: string, open: boolean, options: OpenExternalFileOptions): Promise<OpenExternalFileResult> {
+    const vaultPath = getVaultPath(this.app);
     const cache = this.cache(vaultPath);
     const cachePath = cache.cachePathForRemote(remotePath);
     const result: OpenExternalFileResult = {
@@ -172,11 +199,13 @@ export class FileExternalizerService {
     const cached = fs.existsSync(cachePath);
     const useCache = (why: 'check' | 'download', error: unknown): OpenExternalFileResult => {
       // Offline, signed out, or the file is gone from storage: the cached copy is still useful.
-      console.warn(`Could not ${why === 'check' ? 'check storage for a newer version' : 'download the newer version'}:`, errorMessage(error));
+      result.remoteMissing = isMissingRemotePathError(error);
+      // A fixed description only: provider errors carry the tool's path and the storage path.
+      const kind = result.remoteMissing ? 'not in storage' : isAuthError(error) ? 'signed out' : 'storage unreachable';
+      console.warn(`File Externalizer could not ${why === 'check' ? 'check for a newer version' : 'download the newer version'} (${kind}); opened the cached copy.`);
       result.cacheHit = true;
       result.remoteCheckFailed = why === 'check';
       result.refreshFailed = why === 'download';
-      result.remoteMissing = isMissingRemotePathError(error);
       if (open) openFile(cachePath);
       return result;
     };
@@ -287,20 +316,20 @@ export class FileExternalizerService {
     let missing = 0;
     let errors = 0;
     let changed = 0;
+    let needsRoot = 0;
     const today = new Date().toISOString().slice(0, 10);
 
     for (const file of this.app.vault.getMarkdownFiles()) {
       const text = await this.app.vault.read(file);
       const fm = parseFrontmatter(text);
-      const storedPath = fm.remote_path || fm.proton_path;
-      if (fm.type !== 'external-file' || !storedPath) continue;
-      if (needsRemoteRoot(storedPath, this.settings.remoteRoot)) {
+      if (fm.type !== 'external-file' || !(fm.remote_path || fm.proton_path)) continue;
+      if (needsRemoteRoot(notePathsAreRelative(fm), this.settings.remoteRoot)) {
         // Asking storage for a bare relative path would wrongly report the file missing.
         errors += 1;
-        console.warn(`Could not validate ${file.path}: ${REMOTE_ROOT_NEEDED}`);
+        needsRoot += 1;
         continue;
       }
-      const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
+      const remotePath = noteFullPaths(fm, this.settings.remoteRoot).remote;
       try {
         await this.provider.stat(remotePath);
         found += 1;
@@ -321,7 +350,8 @@ export class FileExternalizerService {
       }
     }
 
-    return { found, missing, changed, errors };
+    if (needsRoot) console.warn(`File Externalizer skipped ${needsRoot} notes: ${REMOTE_ROOT_NEEDED}`);
+    return { found, missing, changed, errors, needsRemoteRoot: needsRoot };
   }
 
   async openCreatedNote(absoluteNotePath: string): Promise<void> {
@@ -338,17 +368,14 @@ export class FileExternalizerService {
   }
 }
 
-/** Compares two modified times as instants, at the precision storage reports them. */
+/**
+ * Compares two modified times as instants, at the precision storage reports them. A time storage didn't report,
+ * or that can't be read, never counts as the same: the file is downloaded again rather than trusted.
+ */
 function sameTime(a: string, b: string): boolean {
   const left = Date.parse(a);
   const right = Date.parse(b);
-  if (Number.isNaN(left) || Number.isNaN(right)) return a === b;
-  return left === right;
-}
-
-/** The error's first line, without the rest of the provider's output. */
-function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).split('\n')[0];
+  return !Number.isNaN(left) && !Number.isNaN(right) && left === right;
 }
 
 function openFile(filePath: string): void {

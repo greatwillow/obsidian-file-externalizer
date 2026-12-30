@@ -249,7 +249,7 @@ test('validateExternalFileNotes only marks clearly missing files, not connection
     console.warn = () => undefined;
     try {
       const result = await service.validateExternalFileNotes();
-      assert.deepEqual(result, { found: 1, missing: 1, changed: 1, errors: 1 });
+      assert.deepEqual(result, { found: 1, missing: 1, changed: 1, errors: 1, needsRemoteRoot: 0 });
     } finally {
       console.warn = originalWarn;
     }

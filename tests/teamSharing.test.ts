@@ -4,7 +4,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { markExternalFileTextMissing, updateExternalFileTextForFolderRename } from '../src/domain/externalFileNote';
 import { parseFrontmatter } from '../src/domain/frontmatter';
-import { resolveNoteRemotePath, toNoteRemotePath } from '../src/domain/paths';
+import { resolveNoteRemotePath, safeRelativeRemotePath, toNoteRemotePath } from '../src/domain/paths';
+import { isMissingRemotePathError } from '../src/providers/protonDriveCliProvider';
 import { FileExternalizerService } from '../src/services/fileExternalizerService';
 import { normalizeSettings } from '../src/settings';
 import { FakeProvider, FakeVault } from './helpers/fakeObsidian';
@@ -23,14 +24,14 @@ function setup(remoteRoot = root, vault = new FakeVault(), provider = new FakePr
   return { vault, provider, service: new FileExternalizerService(vault.app(), settings, provider) };
 }
 
-function relativeNote(remotePath: string, storageFolder = path.posix.dirname(remotePath)): string {
+function relativeNote(remotePath: string, storageFolder = path.posix.dirname(remotePath), relative = true): string {
   return `---
 title: Note
 type: external-file
 status: active
 storage_folder: "${storageFolder === '.' ? '' : storageFolder}"
 remote_path: "${remotePath}"
-context_type: Projects
+${relative ? 'paths_relative_to_remote_root: true\n' : ''}context_type: Projects
 context_name: "Legal"
 updated: 2026-09-01
 ---
@@ -53,17 +54,21 @@ test('note paths are stored relative to the remote root and resolved back', () =
   assert.equal(toNoteRemotePath('/elsewhere/a.pdf', root), '/elsewhere/a.pdf');
   assert.equal(toNoteRemotePath('/x/a.pdf', ''), '/x/a.pdf');
 
-  assert.equal(resolveNoteRemotePath('Projects/Legal/a.pdf', root), `${root}/Projects/Legal/a.pdf`);
-  assert.equal(resolveNoteRemotePath('', root), root);
-  assert.equal(resolveNoteRemotePath(`${root}/Projects/a.pdf`, root), `${root}/Projects/a.pdf`);
-  assert.equal(resolveNoteRemotePath('/older/root/a.pdf', root), '/older/root/a.pdf');
+  assert.equal(resolveNoteRemotePath('Projects/Legal/a.pdf', root, true), `${root}/Projects/Legal/a.pdf`);
+  assert.equal(resolveNoteRemotePath('', root, true), root);
+  assert.equal(resolveNoteRemotePath('Projects/a.pdf', '', true), '');
+  // Older notes, without the marker: used exactly as written, whatever the root.
+  assert.equal(resolveNoteRemotePath(`${root}/Projects/a.pdf`, root, false), `${root}/Projects/a.pdf`);
+  assert.equal(resolveNoteRemotePath('/older/root/a.pdf', root, false), '/older/root/a.pdf');
+  assert.equal(resolveNoteRemotePath('Shared/plan.pdf', 'Shared', false), 'Shared/plan.pdf');
 });
 
 test('relative note paths work with rclone-style roots', () => {
   const rclone = 'team:Company Files';
   assert.equal(toNoteRemotePath(`${rclone}/Projects/a.pdf`, rclone), 'Projects/a.pdf');
-  assert.equal(resolveNoteRemotePath('Projects/a.pdf', rclone), `${rclone}/Projects/a.pdf`);
-  assert.equal(resolveNoteRemotePath(`${rclone}/Projects/a.pdf`, rclone), `${rclone}/Projects/a.pdf`);
+  assert.equal(resolveNoteRemotePath('Projects/a.pdf', rclone, true), `${rclone}/Projects/a.pdf`);
+  // A relative path that happens to start with the root's text is still relative.
+  assert.equal(resolveNoteRemotePath(`${rclone}/Projects/a.pdf`, rclone, true), `${rclone}/${rclone}/Projects/a.pdf`);
 });
 
 test('folder rename rewrites relative paths and the storage folder line, and leaves siblings alone', () => {
@@ -146,7 +151,7 @@ test('rename, trash and validation find notes that hold relative paths', async (
     vault.addNote('A.md', relativeNote('Projects/Legal/a.pdf'));
     vault.addNote('B.md', relativeNote('Projects/Other/b.pdf'));
 
-    assert.deepEqual(await service.validateExternalFileNotes(), { found: 1, missing: 1, changed: 1, errors: 0 });
+    assert.deepEqual(await service.validateExternalFileNotes(), { found: 1, missing: 1, changed: 1, errors: 0, needsRemoteRoot: 0 });
     assert.equal(parseFrontmatter(vault.text('B.md')).status, 'missing');
 
     assert.equal(await service.renameFolder(`${root}/Projects/Legal`, 'Contracts'), 1);
@@ -361,11 +366,11 @@ test('without a remote root, relative notes are skipped, not marked missing, and
   try {
     vault.addNote('A.md', relativeNote('Projects/Acme/plan.pdf'));
     provider.addRemoteFile('/legacy/root/old.pdf', 'old');
-    vault.addNote('Old.md', relativeNote('/legacy/root/old.pdf', '/legacy/root'));
+    vault.addNote('Old.md', relativeNote('/legacy/root/old.pdf', '/legacy/root', false));
     const originalWarn = console.warn;
     console.warn = () => undefined;
     try {
-      assert.deepEqual(await service.validateExternalFileNotes(), { found: 1, missing: 0, changed: 0, errors: 1 });
+      assert.deepEqual(await service.validateExternalFileNotes(), { found: 1, missing: 0, changed: 0, errors: 1, needsRemoteRoot: 1 });
     } finally {
       console.warn = originalWarn;
     }
@@ -381,8 +386,7 @@ test('without a remote root, relative notes are skipped, not marked missing, and
 
 test('a root without a leading slash does not swallow a subfolder of the same name', () => {
   assert.equal(toNoteRemotePath('Shared/Shared/plan.pdf', 'Shared'), 'Shared/plan.pdf');
-  assert.equal(resolveNoteRemotePath('Shared/plan.pdf', 'Shared'), 'Shared/Shared/plan.pdf');
-  assert.equal(resolveNoteRemotePath('C:/Files/a.pdf', 'C:/Files'), 'C:/Files/a.pdf');
+  assert.equal(resolveNoteRemotePath('Shared/plan.pdf', 'Shared', true), 'Shared/Shared/plan.pdf');
 });
 
 test('renaming a folder rewrites an older note\'s storage folder line as a relative path', () => {
@@ -472,6 +476,215 @@ test('paths from notes cannot climb out of the cache or into the kept-edits fold
     provider.addRemoteFile(`${root}/Linked/c.pdf`, 'z');
     await assert.rejects(service.openExternalFile(vault.addNote('L.md', relativeNote('Linked/c.pdf')), false), /outside the cache/);
     assert.deepEqual(fs.readdirSync(outside), []);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    vault.cleanup();
+  }
+});
+
+// Fixes from the second review round
+
+test('a cache entry from before 0.4.0, with no baseline, is always kept before a refresh replaces it', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    // Rewrite the entry as 0.3.0 wrote it: no size, modified time or fingerprint, cached "now".
+    const indexPath = cacheFile(vault, '.cache-index.json');
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    index[`${root}/a.pdf`] = { cachePath: 'Cache/a.pdf', remoteTime: '2026-10-01T10:00:00.000Z', cachedAt: new Date().toISOString() };
+    fs.writeFileSync(indexPath, JSON.stringify(index));
+    fs.writeFileSync(cacheFile(vault, 'a.pdf'), 'quick note');
+
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
+    const result = await service.openExternalFile(note, false);
+    assert.ok(result.keptLocalCopy);
+    assert.equal(fs.readFileSync(result.keptLocalCopy, 'utf8'), 'quick note');
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('an edit of the same length with the same modified time is caught by the fingerprint', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    const cached = cacheFile(vault, 'a.pdf');
+    const { atime, mtime } = fs.statSync(cached);
+    fs.writeFileSync(cached, 'v9');
+    fs.utimesSync(cached, atime, mtime);
+
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
+    const result = await service.openExternalFile(note, false);
+    assert.ok(result.keptLocalCopy);
+    assert.equal(fs.readFileSync(result.keptLocalCopy, 'utf8'), 'v9');
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('storage folders named like the plugin\'s own cache entries, in any letter case, get cache folders of their own', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    const opened = async (remote: string) => {
+      provider.addRemoteFile(`${root}/${remote}`, remote);
+      const note = vault.addNote(`${remote.replace(/\W/g, '_')}.md`, relativeNote(remote));
+      return path.relative(path.join(vault.basePath, 'Cache'), (await service.openExternalFile(note, false)).opened);
+    };
+    assert.equal(await opened('kept edits/a.pdf'), path.join('kept edits (storage)', 'a.pdf'));
+    assert.equal(await opened('KEPT EDITS/b.pdf'), path.join('KEPT EDITS (storage)', 'b.pdf'));
+    assert.equal(await opened('Kept edits (storage)/c.pdf'), path.join('Kept edits (storage) (storage)', 'c.pdf'));
+    assert.equal(await opened('.cache-index.json'), '.cache-index.json (storage)');
+    // The index itself is still the plugin's.
+    JSON.parse(fs.readFileSync(cacheFile(vault, '.cache-index.json'), 'utf8'));
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('trashing a storage folder called "kept edits" leaves the kept edits alone', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    fs.writeFileSync(cacheFile(vault, 'a.pdf'), 'my edits');
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
+    const { keptLocalCopy } = await service.openExternalFile(note, false);
+    assert.ok(keptLocalCopy);
+
+    await service.trashFolder(`${root}/kept edits`);
+    assert.equal(fs.readFileSync(keptLocalCopy, 'utf8'), 'my edits');
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('new notes carry the relative-paths marker, and older notes without it are used exactly as written', async () => {
+  const { vault, provider, service } = setup('Shared');
+  const dir = fs.mkdtempSync(path.join(vault.basePath, '..', 'local-'));
+  try {
+    const local = path.join(dir, 'plan.pdf');
+    fs.writeFileSync(local, 'plan');
+    await service.registerFile({
+      destinationFolder: 'Shared/Shared', documentType: 'Other', filePath: local, shareLink: false, title: 'Plan', uploadFilename: '',
+    });
+    const fm = parseFrontmatter(vault.text('External Files/Other/Plan.md'));
+    assert.equal(fm.paths_relative_to_remote_root, 'true');
+    assert.equal(fm.remote_path, 'Shared/plan.pdf');
+    const opened = await service.openExternalFile(vault.addNote('Again.md', vault.text('External Files/Other/Plan.md')), false);
+    assert.equal(opened.remotePath, 'Shared/Shared/plan.pdf');
+
+    provider.addRemoteFile('Shared/old.pdf', 'old');
+    const older = await service.openExternalFile(vault.addNote('Old.md', relativeNote('Shared/old.pdf', 'Shared', false)), false);
+    assert.equal(older.remotePath, 'Shared/old.pdf');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    vault.cleanup();
+  }
+});
+
+test('renaming an older note outside the root keeps its full paths and adds no marker', () => {
+  const older = relativeNote('/elsewhere/Projects/a.pdf', '/elsewhere/Projects', false);
+  const fm = parseFrontmatter(updateExternalFileTextForFolderRename(
+    older, '/elsewhere/Projects', '/elsewhere/Areas', '2026-09-30', root, contextTypes,
+  ));
+  assert.equal(fm.remote_path, '/elsewhere/Areas/a.pdf');
+  assert.equal(fm.paths_relative_to_remote_root, undefined);
+});
+
+test('a folder name with a backtick still gets a relative storage folder line', () => {
+  const older = relativeNote(`${root}/Projects/Legal/a.pdf`, `${root}/Projects/Legal`, false);
+  const renamed = updateExternalFileTextForFolderRename(
+    older, `${root}/Projects/Legal`, `${root}/Projects/Le\`gal`, '2026-09-30', root, contextTypes,
+  );
+  assert.match(renamed, /^Storage folder: `` Projects\/Le`gal ``$/m);
+  assert.equal(renamed.includes(root), false);
+});
+
+test('a storage path containing "404" or "not found" does not make a sign-in or connection error look like a missing file', () => {
+  const wrapped = (stderr: string) => Object.assign(
+    new Error(`/Users/someone/bin/proton-drive filesystem info /my-files/Case 404/Not found yet/a.pdf --json failed\nstderr: ${stderr}`),
+    { stderr },
+  );
+  assert.equal(isMissingRemotePathError(wrapped('Not logged in')), false);
+  assert.equal(isMissingRemotePathError(wrapped('connect ECONNREFUSED')), false);
+  assert.equal(isMissingRemotePathError(wrapped('Error: item not found')), true);
+});
+
+test('a version storage did not report is never taken as the same version', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '');
+    const second = await service.openExternalFile(note, false);
+    assert.equal(second.cacheHit, false);
+    assert.equal(fs.readFileSync(cacheFile(vault, 'a.pdf'), 'utf8'), 'v2');
+    assert.equal(second.keptLocalCopy, null);
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('two opens of the same file at once never keep a copy nobody edited', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
+    const results = await Promise.all([
+      service.openExternalFile(note, false, { forceRefresh: true }),
+      service.openExternalFile(note, false, { forceRefresh: true }),
+    ]);
+    assert.deepEqual(results.map((result) => result.keptLocalCopy), [null, null]);
+    assert.equal(fs.existsSync(path.join(vault.basePath, 'Cache', 'Kept edits')), false);
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('the cache maps only the root itself away, not a sibling folder that shares its start', () => {
+  assert.equal(safeRelativeRemotePath('/my-files/Team/a.pdf', '/my-files/Team'), 'a.pdf');
+  assert.equal(safeRelativeRemotePath('/my-files/Team Archive/a.pdf', '/my-files/Team'), 'my-files/Team Archive/a.pdf');
+});
+
+test('registering refuses before uploading when the cache path would leave the cache folder', async () => {
+  const { vault, provider, service } = setup();
+  const outside = fs.mkdtempSync(path.join(vault.basePath, '..', 'outside-'));
+  const dir = fs.mkdtempSync(path.join(vault.basePath, '..', 'local-'));
+  try {
+    fs.mkdirSync(path.join(vault.basePath, 'Cache'), { recursive: true });
+    fs.symlinkSync(outside, path.join(vault.basePath, 'Cache', 'Projects'));
+    const local = path.join(dir, 'a.pdf');
+    fs.writeFileSync(local, 'a');
+    await assert.rejects(service.registerFile({
+      destinationFolder: `${root}/Projects`, documentType: 'Other', filePath: local, shareLink: false, title: 'A', uploadFilename: '',
+    }), /outside the cache/);
+    assert.equal(provider.calls.some((call) => call.startsWith('upload')), false);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    vault.cleanup();
+  }
+});
+
+test('a cache index that is a link to another file is refused, not written through', async () => {
+  const { vault, provider, service } = setup();
+  const outside = fs.mkdtempSync(path.join(vault.basePath, '..', 'outside-'));
+  try {
+    const target = path.join(outside, 'precious.txt');
+    fs.writeFileSync(target, 'precious');
+    fs.mkdirSync(path.join(vault.basePath, 'Cache'), { recursive: true });
+    fs.symlinkSync(target, cacheFile(vault, '.cache-index.json'));
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1');
+    await assert.rejects(service.openExternalFile(vault.addNote('A.md', relativeNote('a.pdf', '')), false), /outside the cache|through a link/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'precious');
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
     vault.cleanup();

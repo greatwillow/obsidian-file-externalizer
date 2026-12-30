@@ -1,16 +1,26 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { safeRelativeRemotePath } from '../domain/paths';
 
 /** The folder inside the cache where edited cached copies are kept. Cache cleanup never touches it. */
 export const KEPT_EDITS_FOLDER = 'Kept edits';
+const INDEX_FILE = '.cache-index.json';
+
+/**
+ * Names the plugin uses at the top of the cache folder, matched without regard to letter case (macOS and Windows
+ * disks ignore it). A storage folder with such a name gets " (storage)" added; adding it to names that already
+ * end in " (storage)" too keeps two different storage folders from ever sharing one cache folder.
+ */
+const RESERVED_TOP_NAME = new RegExp(`^(${KEPT_EDITS_FOLDER}|\\.cache-index\\.json|\\.download-.*)( \\(storage\\))*$`, 'i');
 
 interface CacheEntry {
   cachedAt: string;
   cachePath: string;
-  /** The cached file's size and modified time when the plugin wrote it: any difference means it was edited. */
+  /** The cached file's size, modified time and SHA-256 when the plugin wrote it: any difference means it was edited. */
   mtimeMs?: number;
   remoteTime: string;
+  sha256?: string;
   size?: number;
 }
 
@@ -25,8 +35,8 @@ export class CacheService {
 
   cachePathForRemote(remotePath: string): string {
     const parts = safeRelativeRemotePath(remotePath, this.remoteRoot).split('/');
-    // A storage folder that happens to be called "Kept edits" must not land in the kept-edits folder.
-    if (parts[0] === KEPT_EDITS_FOLDER) parts[0] = `${KEPT_EDITS_FOLDER} (storage)`;
+    // A storage folder or file that happens to use one of the plugin's own names must not land on it.
+    if (RESERVED_TOP_NAME.test(parts[0])) parts[0] = `${parts[0]} (storage)`;
     return path.join(this.cacheRoot(), ...parts);
   }
 
@@ -48,24 +58,22 @@ export class CacheService {
       cachedAt: new Date().toISOString(),
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      sha256: fileSha256(cachePath),
     };
     this.writeIndex(index);
   }
 
   /**
-   * True when the cached file may hold edits the plugin didn't write. With no record of it, the answer is yes:
+   * True when the cached file may hold edits the plugin didn't write: its size, modified time or contents differ
+   * from what the plugin recorded. With no baseline (no record, or a record from before 0.4.0), the answer is yes:
    * keeping a copy too many is better than losing someone's work.
    */
   editedSinceRecorded(remotePath: string, cachePath: string): boolean {
     const entry = this.readIndex()[remotePath];
-    if (!entry) return true;
+    if (!entry || entry.size === undefined || entry.mtimeMs === undefined || !entry.sha256) return true;
     const stat = fs.statSync(cachePath);
-    if (entry.size !== undefined && entry.mtimeMs !== undefined) {
-      return stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs;
-    }
-    // Entries from before 0.4.0 have no baseline: compare with when the file was cached.
-    const cachedAtMs = Date.parse(entry.cachedAt);
-    return Number.isNaN(cachedAtMs) || stat.mtimeMs > cachedAtMs + 2000;
+    if (stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) return true;
+    return fileSha256(cachePath) !== entry.sha256;
   }
 
   /**
@@ -123,6 +131,8 @@ export class CacheService {
   remapFolder(oldPath: string, newPath: string): void {
     const oldCachePath = this.cachePathForRemote(oldPath);
     const newCachePath = this.cachePathForRemote(newPath);
+    this.assertClearOfKeptEdits(oldCachePath);
+    this.assertClearOfKeptEdits(newCachePath);
     mergeMovePath(oldCachePath, newCachePath);
     removeEmptyParents(path.dirname(oldCachePath), this.cacheRoot());
 
@@ -147,11 +157,12 @@ export class CacheService {
     if (path.resolve(target) === path.resolve(this.cacheRoot())) {
       // The whole cache: clear it, but keep the kept edits and the index (pruned below).
       for (const name of fs.existsSync(target) ? fs.readdirSync(target) : []) {
-        if (name !== KEPT_EDITS_FOLDER && name !== path.basename(this.indexPath())) {
+        if (name.toLowerCase() !== KEPT_EDITS_FOLDER.toLowerCase() && name !== INDEX_FILE) {
           fs.rmSync(path.join(target, name), { recursive: true, force: true });
         }
       }
     } else {
+      this.assertClearOfKeptEdits(target);
       fs.rmSync(target, { recursive: true, force: true });
     }
     removeEmptyParents(path.dirname(target), this.cacheRoot());
@@ -169,7 +180,19 @@ export class CacheService {
   }
 
   indexPath(): string {
-    return path.join(this.cacheRoot(), '.cache-index.json');
+    return path.join(this.cacheRoot(), INDEX_FILE);
+  }
+
+  /**
+   * Refuses to move or delete a cache path that is, holds, or sits inside the kept-edits folder once letter case
+   * and links are resolved: a last guard so that no storage folder's cleanup can reach someone's kept edits.
+   */
+  private assertClearOfKeptEdits(target: string): void {
+    const kept = realOrResolved(this.keptEditsRoot()).toLowerCase();
+    const real = realOrResolved(target).toLowerCase();
+    if (real === kept || real.startsWith(`${kept}${path.sep}`) || kept.startsWith(`${real}${path.sep}`)) {
+      throw new Error(`Refusing to change the cache's ${KEPT_EDITS_FOLDER} folder: ${path.relative(this.vaultPath, target)}`);
+    }
   }
 
   readIndex(): CacheIndex {
@@ -182,10 +205,39 @@ export class CacheService {
     }
   }
 
+  /** Writes the index through a temporary file and a rename, refusing an index that is a link to elsewhere. */
   writeIndex(index: CacheIndex): void {
-    fs.mkdirSync(path.dirname(this.indexPath()), { recursive: true });
-    fs.writeFileSync(this.indexPath(), JSON.stringify(index, null, 2));
+    const indexPath = this.indexPath();
+    this.assertInsideCache(indexPath);
+    if (fs.existsSync(indexPath) && fs.lstatSync(indexPath).isSymbolicLink()) {
+      throw new Error(`Refusing to write the cache index through a link: ${path.relative(this.vaultPath, indexPath)}`);
+    }
+    const temp = `${indexPath}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(index, null, 2));
+    fs.renameSync(temp, indexPath);
   }
+}
+
+/** The file's real path with its on-disk letter case, or, for a path that doesn't exist yet, the path resolved. */
+function realOrResolved(filePath: string): string {
+  try {
+    return fs.realpathSync.native(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function fileSha256(filePath: string): string {
+  const hash = createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(1024 * 1024);
+    let read: number;
+    while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, read));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 function localStamp(date: Date): string {

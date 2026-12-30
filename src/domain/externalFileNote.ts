@@ -6,6 +6,8 @@ import {
   deriveContextName,
   deriveContextType,
   descendantOrSame,
+  notePathsAreRelative,
+  RELATIVE_PATHS_FIELD,
   replacePathPrefix,
   resolveNoteRemotePath,
   toNoteRemotePath,
@@ -45,6 +47,7 @@ storage: external
 storage_provider: ${input.provider}
 storage_folder: ${yamlString(input.remoteFolder)}
 remote_path: ${yamlString(input.remotePath)}
+${RELATIVE_PATHS_FIELD}: true
 share_link: ${input.shareLink === 'none' ? 'none' : yamlString(input.shareLink)}
 original_filename: ${yamlString(input.originalFilename)}
 upload_filename: ${yamlString(input.uploadFilename)}
@@ -86,30 +89,32 @@ export function updateExternalFileTextForFolderRename(
   contextTypes: string[],
 ): string {
   const fm = parseFrontmatter(text);
-  const storedRemote = fm.remote_path || fm.proton_path || '';
-  const oldStorage = 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot) : '';
-  const oldRemote = storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot) : '';
+  if (fm.type !== 'external-file') return text;
+  const { storage: oldStorage, remote: oldRemote } = noteFullPaths(fm, remoteRoot);
   const affected = (oldStorage && descendantOrSame(oldStorage, oldPath)) || (oldRemote && descendantOrSame(oldRemote, oldPath));
   if (!affected) return text;
 
-  // Full paths anywhere in the note (older notes, links in the body) are rewritten in place.
-  let replaced = replacePathPrefix(text, oldPath, newPath);
-  // The plugin's own storage folder line is written afresh, relative, from the same value as storage_folder,
-  // so an older note's line doesn't keep the full path (and the root of whoever renamed the folder).
-  replaced = replaced.replace(/^Storage folder: `([^`]*)`$/m, (line, value: string) => {
-    const full = resolveNoteRemotePath(value, remoteRoot);
-    if (!full) return line;
-    const moved = movedPath(full, oldPath, newPath);
-    return descendantOrSame(moved, newPath) ? storageFolderLine(toNoteRemotePath(moved, remoteRoot)) : line;
-  });
-
   const newStorage = oldStorage ? movedPath(oldStorage, oldPath, newPath) : '';
   const newRemote = oldRemote ? movedPath(oldRemote, oldPath, newPath) : '';
+  // An older note becomes relative too, when both its paths are inside the root; one outside it stays full.
+  const root = remoteRoot.replace(/\/+$/g, '');
+  const relative = Boolean(root) && [newStorage, newRemote].every((value) => !value || descendantOrSame(value, root));
+  const stored = (value: string) => (relative ? toNoteRemotePath(value, root) : value);
+
+  // Full paths anywhere in the note (links in the body, for example) are rewritten in place.
+  let replaced = replacePathPrefix(text, oldPath, newPath);
+  // The plugin's own storage folder line is written afresh from the same value as storage_folder, so it never
+  // keeps a full path (and the root of whoever renamed the folder) or a fragment the replacement above changed.
+  if (oldStorage) {
+    replaced = replaced.replace(/^Storage folder: .*$/m, () => storageFolderLine(stored(newStorage)));
+  }
+
   const updates = {
     updated: { value: today },
-    ...(oldStorage ? { storage_folder: { value: toNoteRemotePath(newStorage, remoteRoot), quote: true } } : {}),
-    ...(fm.remote_path ? { remote_path: { value: toNoteRemotePath(newRemote, remoteRoot), quote: true } } : {}),
-    ...(!fm.remote_path && fm.proton_path ? { proton_path: { value: toNoteRemotePath(newRemote, remoteRoot), quote: true } } : {}),
+    ...(oldStorage ? { storage_folder: { value: stored(newStorage), quote: true } } : {}),
+    ...(fm.remote_path ? { remote_path: { value: stored(newRemote), quote: true } } : {}),
+    ...(!fm.remote_path && fm.proton_path ? { proton_path: { value: stored(newRemote), quote: true } } : {}),
+    ...(relative ? { [RELATIVE_PATHS_FIELD]: { value: 'true', raw: true } } : {}),
     ...(newStorage ? {
       context_type: { value: deriveContextType(newStorage, remoteRoot, contextTypes) },
       context_name: { value: deriveContextName(newStorage, remoteRoot), quote: true },
@@ -118,12 +123,27 @@ export function updateExternalFileTextForFolderRename(
   return setFrontmatterFields(replaced, updates);
 }
 
+/**
+ * A note's storage folder and remote path as full paths on this computer. A relative note on a computer
+ * without a remote root gets empty strings, so it matches no folder.
+ */
+export function noteFullPaths(fm: Record<string, string>, remoteRoot: string): { remote: string; storage: string } {
+  const relative = notePathsAreRelative(fm);
+  const storedRemote = fm.remote_path || fm.proton_path || '';
+  return {
+    storage: 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot, relative) : '',
+    remote: storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot, relative) : '',
+  };
+}
+
 function movedPath(fullPath: string, oldPath: string, newPath: string): string {
   return descendantOrSame(fullPath, oldPath) ? newPath + fullPath.slice(oldPath.length) : fullPath;
 }
 
-function storageFolderLine(relativeFolder: string): string {
-  return relativeFolder ? `Storage folder: \`${relativeFolder}\`` : 'Storage folder: top folder';
+/** The note body's storage folder line. A folder name with a backtick gets a longer code fence. */
+function storageFolderLine(folder: string): string {
+  if (!folder) return 'Storage folder: top folder';
+  return folder.includes('`') ? `Storage folder: \`\` ${folder} \`\`` : `Storage folder: \`${folder}\``;
 }
 
 export function markExternalFileTextMissing(
@@ -136,9 +156,7 @@ export function markExternalFileTextMissing(
   const fm = parseFrontmatter(text);
   // Only the plugin's own notes: other notes may use storage_folder or status for something else.
   if (fm.type !== 'external-file') return text;
-  const storedRemote = fm.remote_path || fm.proton_path || '';
-  const storage = 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot) : '';
-  const remote = storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot) : '';
+  const { storage, remote } = noteFullPaths(fm, remoteRoot);
   const affected = (storage && descendantOrSame(storage, folderOrFilePath)) ||
     (remote && descendantOrSame(remote, folderOrFilePath));
   if (!affected) return text;

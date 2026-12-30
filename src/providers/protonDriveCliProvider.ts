@@ -213,11 +213,6 @@ export function isAuthError(error: unknown): boolean {
   return /not (logged|signed) in|log ?in|sign ?in|unauthori[sz]ed|unauthenticated|authenticat|\b401\b|session (has )?expired/i.test(output);
 }
 
-function errorText(error: unknown): string {
-  const err = error as { message?: string; stderr?: string; stdout?: string };
-  return `${err?.message || ''}\n${err?.stderr || ''}\n${err?.stdout || ''}`.toLowerCase();
-}
-
 function firstLine(error: unknown): string {
   const err = error as { message?: string; stderr?: string };
   return String(err?.stderr || err?.message || '').trim().split(/\r?\n/)[0] || '';
@@ -229,11 +224,16 @@ function findUrl(text: string): string | null {
 }
 
 export function isMissingRemotePathError(error: unknown): boolean {
-  const message = errorText(error);
-  return message.includes('not found') ||
-    message.includes('does not exist') ||
-    message.includes('no such file') ||
-    message.includes('404');
+  // A sign-in problem is never a missing file, whatever else the output says.
+  if (isAuthError(error)) return false;
+  // As in isAuthError: the CLI's own output first, because the wrapped message echoes the command and its paths,
+  // and a folder named "Case 404" or "Not found yet" must not make an unreachable file look deleted.
+  const err = error as { message?: string; stderr?: string; stdout?: string };
+  const output = (`${err?.stderr || ''}\n${err?.stdout || ''}`.trim() || err?.message || '').toLowerCase();
+  return output.includes('not found') ||
+    output.includes('does not exist') ||
+    output.includes('no such file') ||
+    /\b404\b/.test(output);
 }
 
 function protonItemName(item: ProtonItem): string {
