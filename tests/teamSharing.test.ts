@@ -833,3 +833,20 @@ test('a folder name with a run of backticks gets a code fence longer than the ru
   );
   assert.match(renamed, /^Storage folder: ``` Projects\/Le``gal ```$/m);
 });
+
+test('an edited file moved aside for a refresh survives when keeping it fails', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('a.pdf', ''));
+    await service.openExternalFile(note, false);
+    fs.writeFileSync(cacheFile(vault, 'a.pdf'), 'my notes');
+    // A plain file where the kept-edits folder should be makes keeping the copy fail.
+    fs.writeFileSync(cacheFile(vault, 'Kept edits'), 'in the way');
+    provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
+    await assert.rejects(service.openExternalFile(note, false));
+    assert.equal(fs.readFileSync(cacheFile(vault, 'a.pdf'), 'utf8'), 'my notes');
+  } finally {
+    vault.cleanup();
+  }
+});

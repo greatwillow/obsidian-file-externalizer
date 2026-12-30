@@ -93,7 +93,13 @@ export class CacheService {
     if (fs.existsSync(cachePath)) {
       const previous = path.join(tempDir, `previous-${randomUUID()}`);
       fs.renameSync(cachePath, previous);
-      if (await this.editedSinceRecorded(remotePath, previous)) kept = this.keepEditedCopy(previous, cachePath);
+      try {
+        if (await this.editedSinceRecorded(remotePath, previous)) kept = this.keepEditedCopy(previous, cachePath);
+      } catch (error) {
+        // The caller deletes tempDir, so the moved-aside file must leave it before the error goes on.
+        this.rescue(previous, cachePath);
+        throw error;
+      }
     }
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     // Never replaces: if something appeared at the path after the move above, it is kept, then the install retried.
@@ -103,7 +109,9 @@ export class CacheService {
         return kept;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        kept = this.keepEditedCopy(cachePath, cachePath);
+        // Report the first kept copy if there are two; both stay in the kept-edits folder.
+        kept = kept ?? this.keepEditedCopy(cachePath, cachePath);
+        if (fs.existsSync(cachePath)) this.keepEditedCopy(cachePath, cachePath);
       }
     }
   }
@@ -124,6 +132,23 @@ export class CacheService {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.renameSync(filePath, target);
     return target;
+  }
+
+  /**
+   * Puts a moved-aside file somewhere that survives: back at its cache path if that is free, otherwise beside it as
+   * "<name> (recovered <id>).<ext>". Never throws, so it can't hide the error that made it necessary.
+   */
+  private rescue(movedAside: string, cachePath: string): void {
+    try {
+      if (!fs.existsSync(cachePath)) {
+        fs.renameSync(movedAside, cachePath);
+        return;
+      }
+      const ext = path.extname(cachePath);
+      fs.renameSync(movedAside, `${cachePath.slice(0, cachePath.length - ext.length)} (recovered ${randomUUID().slice(0, 8)})${ext}`);
+    } catch {
+      // Left in place; the error that brought us here is reported.
+    }
   }
 
   /** A new folder for downloads and copies, beside the cached files so moving out of it never crosses disks. */
