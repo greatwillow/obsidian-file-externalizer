@@ -20,7 +20,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     contextTypes: ['Projects', 'Areas', 'General'],
     ...overrides,
   });
-  const service = new FileExternalizerService(vault.app(), settings, provider);
+  const service = new FileExternalizerService(vault.app(), settings, provider, { cacheRoot: path.join(vault.basePath, 'Cache') });
   return { vault, provider, service, settings };
 }
 

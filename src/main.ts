@@ -1,8 +1,9 @@
 import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
-import { relative } from 'node:path';
-import { findExternalFileNote, getVaultPath } from './platform/obsidianVault';
-import { FileExternalizerService, OpenExternalFileResult, StorageError } from './services/fileExternalizerService';
+import fs from 'node:fs';
+import { CACHE_LOCATION_KEY } from './platform/cacheLocation';
+import { findExternalFileNote } from './platform/obsidianVault';
+import { FileExternalizerService, openFile, OpenExternalFileResult, StorageError } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
 import { FileExternalizerSettingTab } from './ui/settingsTab';
 
@@ -14,6 +15,13 @@ export default class FileExternalizerPlugin extends Plugin {
     await this.loadSettings();
     this.rebuildService();
     this.addSettingTab(new FileExternalizerSettingTab(this.app, this));
+    this.app.workspace.onLayoutReady(() => { void this.moveVaultCache(); });
+
+    this.addCommand({
+      id: 'show-kept-edits',
+      name: 'Show Kept Edits',
+      callback: () => this.showKeptEditsCommand(),
+    });
 
     this.addCommand({
       id: 'register-file',
@@ -62,9 +70,50 @@ export default class FileExternalizerPlugin extends Plugin {
     return this.service;
   }
 
+  /** The cache location chosen on this computer, kept in Obsidian's per-computer storage, never in data.json. */
+  cacheLocation(): string {
+    const value: unknown = this.app.loadLocalStorage(CACHE_LOCATION_KEY);
+    return typeof value === 'string' ? value : '';
+  }
+
+  setCacheLocation(value: string): void {
+    this.app.saveLocalStorage(CACHE_LOCATION_KEY, value.trim() || null);
+    this.rebuildService();
+  }
+
   /** Settings changes (remote root, CLI path, ...) take effect without restarting Obsidian. */
   private rebuildService(): void {
-    this.service = new FileExternalizerService(this.app, this.settings);
+    this.service = new FileExternalizerService(this.app, this.settings, undefined, { cacheLocation: this.cacheLocation() });
+  }
+
+  private async moveVaultCache(): Promise<void> {
+    if (!this.service) return;
+    try {
+      const moved = await this.service.moveVaultCache();
+      if (!moved || moved.moved + moved.kept + moved.leftBehind === 0) return;
+      const lines = [`File Externalizer moved its cache out of the vault, to ${moved.to}.`];
+      if (moved.kept) lines.push(`${plural(moved.kept, 'file')} that clashed with the new cache went to Kept edits.`);
+      if (moved.leftBehind) lines.push(`${plural(moved.leftBehind, 'link')} or special files stayed in "${moved.from}"; move or delete them yourself.`);
+      lines.push(`If git tracked "${moved.from}", run: git rm -r --cached "${moved.from}" and commit.`);
+      new Notice(lines.join('\n'), 0);
+    } catch (error) {
+      new Notice('File Externalizer could not move its cache out of the vault. See developer console.', 10000);
+      console.error('Moving the cache out of the vault failed:', safeError(error));
+    }
+  }
+
+  private showKeptEditsCommand(): void {
+    if (!this.service) return;
+    try {
+      const folder = this.service.keptEditsFolder();
+      if (!fs.existsSync(folder)) {
+        new Notice('No kept edits yet: nothing has been kept on this computer.');
+        return;
+      }
+      openFile(folder);
+    } catch (error) {
+      new Notice(`Show Kept Edits failed. ${error instanceof Error ? error.message : ''}`, 10000);
+    }
   }
 
   private async checkSetupCommand(): Promise<void> {
@@ -93,14 +142,14 @@ export default class FileExternalizerPlugin extends Plugin {
       const result = await this.service.openExternalFile(noteFile, true, { forceRefresh });
       progress.hide();
       const important = result.keptLocalCopy || result.remoteCheckFailed || result.refreshFailed;
-      new Notice(openResultMessage(result, getVaultPath(this.app)), important ? 10000 : undefined);
+      new Notice(openResultMessage(result), important ? 10000 : undefined);
     } catch (error) {
       progress.hide();
       // A storage failure is reported by its kind only: the provider's own error names the tool's path and the
       // storage path, which shouldn't end up in a console log someone shares for support.
       const shown = error instanceof StorageError || (error instanceof Error && error.message.startsWith('Set Remote root'));
       new Notice(`${commandName} failed. ${shown ? (error as Error).message : 'See developer console.'}`, 10000);
-      console.error(`${commandName} failed:`, error instanceof StorageError ? error.message : error);
+      console.error(`${commandName} failed:`, safeError(error));
     }
   }
 
@@ -127,7 +176,18 @@ function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? '' : 's'}`;
 }
 
-function openResultMessage(result: OpenExternalFileResult, vaultPath: string): string {
+/**
+ * What to log for a failure: a storage failure's kind, or a file-system error's code and operation. Neither names
+ * the tool's path or a file's path, which can hold the person's account name and private file names.
+ */
+function safeError(error: unknown): unknown {
+  if (error instanceof StorageError) return error.message;
+  const fsError = error as NodeJS.ErrnoException;
+  if (fsError?.code && fsError.syscall) return `${fsError.code} during ${fsError.syscall}`;
+  return error;
+}
+
+function openResultMessage(result: OpenExternalFileResult): string {
   if (result.remoteMissing) {
     return 'The file is no longer in storage. Opened the cached copy.';
   }
@@ -143,7 +203,7 @@ function openResultMessage(result: OpenExternalFileResult, vaultPath: string): s
         : 'Downloaded and opened external file.',
   ];
   if (result.keptLocalCopy) {
-    lines.push(`Your edited copy was kept at "${relative(vaultPath, result.keptLocalCopy)}" in the vault folder. Edits to cached files are not uploaded.`);
+    lines.push(`Your edited copy was kept at "${result.keptLocalCopy}". Run Show Kept Edits to open the folder. Edits to cached files are not uploaded.`);
   }
   return lines.join('\n');
 }

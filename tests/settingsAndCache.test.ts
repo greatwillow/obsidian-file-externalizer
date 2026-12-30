@@ -47,7 +47,7 @@ test('CacheService seeds, remaps, and removes cached external files', async () =
     fs.mkdirSync(vault, { recursive: true });
     fs.writeFileSync(source, 'pdf');
 
-    const cache = new CacheService(vault, 'Cache', '/remote/files');
+    const cache = new CacheService(path.join(tmp, 'cache'), '/remote/files');
     await cache.seedFromLocalFile(source, '/remote/files/Projects/Legal/T1.pdf', '2026-09-30T00:00:00Z');
 
     const originalCachePath = cache.cachePathForRemote('/remote/files/Projects/Legal/T1.pdf');

@@ -12,7 +12,7 @@ async function withCache(fn: (cache: CacheService, vault: string, tmp: string) =
   try {
     const vault = path.join(tmp, 'vault');
     fs.mkdirSync(vault, { recursive: true });
-    await fn(new CacheService(vault, 'Cache', root), vault, tmp);
+    await fn(new CacheService(path.join(tmp, 'cache'), root), vault, tmp);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -41,10 +41,10 @@ test('has() reflects whether the cached file exists', async () => {
   });
 });
 
-test('index entries store vault-relative cache paths', async () => {
+test('index entries store cache paths relative to the cache folder', async () => {
   await withCache(async (cache, _vault, tmp) => {
     await cache.seedFromLocalFile(source(tmp, 'a.pdf', 'a'), `${root}/A/a.pdf`, 't1');
-    assert.equal(cache.readIndex()[`${root}/A/a.pdf`].cachePath, path.join('Cache', 'A', 'a.pdf'));
+    assert.equal(cache.readIndex()[`${root}/A/a.pdf`].cachePath, path.join('A', 'a.pdf'));
   });
 });
 

@@ -1,6 +1,10 @@
 import { DEFAULT_CONTEXT_TYPES, DEFAULT_DOCUMENT_TYPES } from './constants';
 
 export interface FileExternalizerSettings {
+  /**
+   * Before 0.4.0, the cache folder inside the vault. The cache now lives outside the vault on each computer; this is
+   * read only to move an old cache folder out.
+   */
   cacheFolder: string;
   contextTypes: string[];
   documentTypes: string[];

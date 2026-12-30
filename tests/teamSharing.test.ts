@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +24,8 @@ function setup(remoteRoot = root, vault = new FakeVault(), provider = new FakePr
     documentTypes: ['Reference', 'Other'],
     contextTypes,
   });
-  return { vault, provider, service: new FileExternalizerService(vault.app(), settings, provider) };
+  const cacheRoot = path.join(vault.basePath, 'Cache');
+  return { vault, provider, service: new FileExternalizerService(vault.app(), settings, provider, { cacheRoot }) };
 }
 
 function relativeNote(remotePath: string, storageFolder = path.posix.dirname(remotePath), relative = true): string {
@@ -495,7 +497,7 @@ test('a cache entry from before 0.4.0, with no baseline, is always kept before a
     // Rewrite the entry as 0.3.0 wrote it: no size, modified time or fingerprint, cached "now".
     const indexPath = cacheFile(vault, '.cache-index.json');
     const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-    index[`${root}/a.pdf`] = { cachePath: 'Cache/a.pdf', remoteTime: '2026-10-01T10:00:00.000Z', cachedAt: new Date().toISOString() };
+    index[`${root}/a.pdf`] = { cachePath: 'a.pdf', remoteTime: '2026-10-01T10:00:00.000Z', cachedAt: new Date().toISOString() };
     fs.writeFileSync(indexPath, JSON.stringify(index));
     fs.writeFileSync(cacheFile(vault, 'a.pdf'), 'quick note');
 
@@ -709,7 +711,7 @@ test('trashing a folder never touches files an older version cached for a differ
     fs.writeFileSync(legacy, 'annotated');
     fs.writeFileSync(cacheFile(vault, '.cache-index.json'), JSON.stringify({
       [`${root}/Kept edits (storage)/notes.pdf`]: {
-        cachePath: path.join('Cache', 'Kept edits (storage)', 'notes.pdf'), remoteTime: 't', cachedAt: '2026-01-01T00:00:00Z',
+        cachePath: path.join('Kept edits (storage)', 'notes.pdf'), remoteTime: 't', cachedAt: '2026-01-01T00:00:00Z',
       },
     }));
     await service.trashFolder(`${root}/Kept edits`);
@@ -759,7 +761,7 @@ test('renaming a folder moves cached copies with their baseline, so an unedited 
 test('a refresh never replaces a file that appears at the cache path after the old one was moved aside', async () => {
   const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fe-replace-'));
   try {
-    const cache = new CacheService(path.join(tmp, 'vault'), 'Cache', root);
+    const cache = new CacheService(path.join(tmp, 'cache'), root);
     const cachePath = cache.cachePathForRemote(`${root}/a.pdf`);
     const tempDir = cache.makeTempDir();
     const downloaded = path.join(tempDir, 'a.pdf');
@@ -846,6 +848,59 @@ test('an edited file moved aside for a refresh survives when keeping it fails', 
     provider.addRemoteFile(`${root}/a.pdf`, 'v2', '2026-10-02T10:00:00.000Z');
     await assert.rejects(service.openExternalFile(note, false));
     assert.equal(fs.readFileSync(cacheFile(vault, 'a.pdf'), 'utf8'), 'my notes');
+  } finally {
+    vault.cleanup();
+  }
+});
+
+// Fixes from the fourth review round
+
+test('a refresh records the fingerprint of the download, not of what is at the cache path afterwards', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    await service.openExternalFile(vault.addNote('A.md', relativeNote('a.pdf', '')), false);
+    const index = JSON.parse(fs.readFileSync(cacheFile(vault, '.cache-index.json'), 'utf8'));
+    const expected = createHash('sha256').update('v1').digest('hex');
+    assert.equal(index[`${root}/a.pdf`].sha256, expected);
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('renaming a folder when only its letter case changes moves the cached files', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/Legal/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    await service.openExternalFile(vault.addNote('A.md', relativeNote('Legal/a.pdf')), false);
+    await service.renameFolder(`${root}/Legal`, 'legal');
+    const index = JSON.parse(fs.readFileSync(cacheFile(vault, '.cache-index.json'), 'utf8'));
+    assert.deepEqual(Object.keys(index), [`${root}/legal/a.pdf`]);
+    assert.equal(fs.readFileSync(path.join(vault.basePath, 'Cache', index[`${root}/legal/a.pdf`].cachePath), 'utf8'), 'v1');
+  } finally {
+    vault.cleanup();
+  }
+});
+
+test('a folder trashed in storage still marks its notes missing when clearing the cache fails', async () => {
+  const { vault, provider, service } = setup();
+  try {
+    provider.addRemoteFile(`${root}/Legal/a.pdf`, 'v1', '2026-10-01T10:00:00.000Z');
+    const note = vault.addNote('A.md', relativeNote('Legal/a.pdf'));
+    await service.openExternalFile(note, false);
+    // An index entry pointing outside the cache makes the cleanup refuse.
+    const indexPath = cacheFile(vault, '.cache-index.json');
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    index[`${root}/Legal/a.pdf`].cachePath = path.join('..', '..', 'elsewhere.pdf');
+    fs.writeFileSync(indexPath, JSON.stringify(index));
+    const originalWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      assert.equal(await service.trashFolder(`${root}/Legal`), 1);
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(parseFrontmatter(vault.text('A.md')).status, 'missing');
   } finally {
     vault.cleanup();
   }

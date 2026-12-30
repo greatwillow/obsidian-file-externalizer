@@ -130,7 +130,7 @@ export class ProtonDriveCliProvider implements StorageProvider {
   async downloadFile(remotePath: string, destinationFolder: string): Promise<StoredFile> {
     await this.run(['filesystem', 'download', '-f', 'remove', remotePath, destinationFolder]);
     const downloaded = path.join(destinationFolder, path.basename(remotePath));
-    if (!fs.existsSync(downloaded)) throw new Error('Download completed, but expected file was not found.');
+    if (!fs.existsSync(downloaded)) throw new Error('Download finished, but the downloaded file is not where the CLI said it would be.');
     const stat = fs.statSync(downloaded);
     return {
       modifiedTime: stat.mtime.toISOString(),

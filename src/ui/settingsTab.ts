@@ -8,6 +8,14 @@ export class FileExternalizerSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  private cacheDescription(): string {
+    try {
+      return cacheDescriptionText(this.plugin.getService()?.cacheRoot() ?? null, null);
+    } catch (error) {
+      return cacheDescriptionText(null, error instanceof Error ? error.message : String(error));
+    }
+  }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
@@ -39,15 +47,16 @@ export class FileExternalizerSettingTab extends PluginSettingTab {
           await this.save();
         }));
 
-    new Setting(containerEl)
-      .setName('Cache folder')
-      .setDesc('Vault-local cache folder for downloaded/opened external files.')
+    const cacheSetting = new Setting(containerEl)
+      .setName('Cache location (this computer)')
+      .setDesc(this.cacheDescription())
       .addText((text) => text
-        .setPlaceholder('File Externalizer Cache')
-        .setValue(this.plugin.settings.cacheFolder)
-        .onChange(async (value) => {
-          this.plugin.settings.cacheFolder = value.trim();
-          await this.save();
+        .setPlaceholder('Default')
+        .setValue(this.plugin.cacheLocation())
+        .onChange((value) => {
+          // Saved on this computer only, so one person's folder never reaches teammates through data.json.
+          this.plugin.setCacheLocation(value);
+          cacheSetting.setDesc(this.cacheDescription());
         }));
 
     new Setting(containerEl)
@@ -158,6 +167,11 @@ function renderStatus(el: HTMLElement, status: SetupStatus): void {
     row.createEl('strong', { text: `${check.label}: ` });
     row.appendText(check.detail);
   }
+}
+
+function cacheDescriptionText(folder: string | null, problem: string | null): string {
+  const where = problem ? `Not usable: ${problem}` : `Downloaded files are kept in ${folder}.`;
+  return `${where} Leave empty for the default, outside the vault. Changing it doesn't move files already cached: move the folder yourself first, or they download again when opened.`;
 }
 
 function splitList(value: string): string[] {

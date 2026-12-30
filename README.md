@@ -70,7 +70,21 @@ npm run install:release -- /path/to/your-vault 0.2.0    # a specific version
 
 ## Configuration
 
-The plugin ships with generic defaults. Each vault configures its own storage root, cache folder, external-note folder, and document types in `.obsidian/plugins/file-externalizer/data.json` or through the plugin settings UI.
+The plugin ships with generic defaults. Each vault configures its own storage root, external-note folder, and document types in `.obsidian/plugins/file-externalizer/data.json` or through the plugin settings UI.
+
+### Where cached files live
+
+Each computer keeps its own cache of the files it opened, outside the vault, so git and vault sync never pick them up:
+
+| System | Default cache folder |
+|---|---|
+| macOS | `~/Library/Application Support/obsidian-file-externalizer/<vault name> <id>` |
+| Windows | `%LOCALAPPDATA%\obsidian-file-externalizer\<vault name> <id>` |
+| Linux | `$XDG_DATA_HOME/obsidian-file-externalizer/<vault name> <id>` (by default `~/.local/share/...`) |
+
+These are the systems' folders for an app's own data, which are never cleared automatically. **Cache location (this computer)** in Settings picks another folder, such as one on a larger disk. It is saved on that computer only, not in `data.json`, and must be outside the vault. Changing it doesn't move files already cached.
+
+Versions before 0.4.0 kept the cache inside the vault (`File Externalizer Cache` by default). On first start, 0.4.0 moves that folder's files, index and kept edits into the new cache and removes the old folder once it is empty. A file that would land on one already in the new cache goes to `Kept edits`, and links are left in place. If git tracked the old folder, the notice gives the `git rm -r --cached` command that stops tracking it.
 
 When you choose a file to register, the plugin guesses its document type from the extension (`.pdf` is Documents, `.png` is Images, `.mp4` is Media, `.zip` is Archives). It only picks a type the vault has configured, otherwise it picks Other, and you can always change it.
 
@@ -85,7 +99,7 @@ flowchart TD
   fresh -- "yes" --> open["Open the cached copy"]
   fresh -- "no, or not cached yet" --> download["Download into a temporary folder"]
   download --> edited{"Was the cached copy edited here?"}
-  edited -- "yes" --> keep["Move it to the cache's Kept edits folder"]
+  edited -- "yes" --> keep["Move it to Kept edits in this computer's cache"]
   edited -- "no" --> replace["Replace the cached copy"]
   keep --> replace
   replace --> open
@@ -96,15 +110,15 @@ Notes travel with the vault; the files themselves live in the shared storage, an
 - **Set Remote root on every computer.** Paths in notes (`remote_path`, `storage_folder`) are relative to it, such as `Projects/Acme/plan.pdf`, and the note says so with `paths_relative_to_remote_root: true`. A note then works for everyone even when each person reaches the shared storage through a different root. Without a root, notes with relative paths don't open, and validation skips them instead of marking them missing.
 - **Update everyone before anyone registers files.** Versions before 0.4.0 can't read relative paths, so a note registered with 0.4.0 doesn't open for a teammate still on 0.3.0.
 - **Notes from earlier versions hold full paths** and have no `paths_relative_to_remote_root` line. Their paths are used exactly as written, so they open only on computers that reach storage through the same root as whoever registered them. A folder rename that touches one switches it to relative paths when both its paths are inside the root.
-- **Keep the cache out of the vault's sync.** The cache folder (set in Settings) holds downloaded files and the edited copies the plugin kept. Add it to the vault's `.gitignore`, or whatever your sync uses to leave files out, so files don't reach people who can't see them in storage.
 - **Opening a cached file checks for a newer version.** If storage can't be reached, or the download fails, the cached copy opens unchanged and a notice says why. If the file is gone from storage, the notice says that instead.
-- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in the cache folder, named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. A cached file the plugin can't prove unchanged (for example one cached by a version before 0.4.0) is kept too. Renaming or trashing a storage folder never touches `Kept edits`, and only touches cached files the plugin recorded for that folder: unedited copies are deleted, and edited ones (or ones cached before 0.4.0, which it can't prove unedited) go to `Kept edits`.
+- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in this computer's cache folder (run **Show Kept Edits** to open it), named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. A cached file the plugin can't prove unchanged (for example one cached by a version before 0.4.0) is kept too. Renaming or trashing a storage folder never touches `Kept edits`, and only touches cached files the plugin recorded for that folder. Renaming moves them to the new name. Trashing deletes unedited copies and moves edited ones (or ones cached before 0.4.0, which it can't prove unedited) to `Kept edits`.
 
 ## Commands
 
 - `File Externalizer: Register File`
 - `File Externalizer: Open External File`
 - `File Externalizer: Refresh External File`: download the latest version even if the cached copy looks current.
+- `File Externalizer: Show Kept Edits`: open this computer's folder of kept edited copies.
 - `File Externalizer: Validate External File Notes`
 - `File Externalizer: Check Setup`
 

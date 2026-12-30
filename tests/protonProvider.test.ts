@@ -221,7 +221,7 @@ test('downloadFile returns the downloaded file, and fails if the CLI produced no
     const stored = await ok.provider.downloadFile('/my-files/Root/a.pdf', dest);
     assert.equal(stored.path, path.join(dest, 'a.pdf'));
     assert.equal(stored.size, 5);
-    await assert.rejects(empty.provider.downloadFile('/my-files/Root/b.pdf', dest), /expected file was not found/);
+    await assert.rejects(empty.provider.downloadFile('/my-files/Root/b.pdf', dest), /not where the CLI said it would be/);
   } finally {
     ok.cleanup();
     empty.cleanup();

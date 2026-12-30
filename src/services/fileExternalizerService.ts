@@ -27,7 +27,8 @@ import {
 import { getVaultPath, uniqueMarkdownPath, vaultRelativePath } from '../platform/obsidianVault';
 import { ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
 import { LoginResult, SetupStatus, StorageErrorKind, StorageProvider } from '../providers/storageProvider';
-import { CacheService } from './cacheService';
+import { CacheService, VaultCacheMove } from './cacheService';
+import { resolveCacheRoot, VaultIdentity } from '../platform/cacheLocation';
 
 export interface RegisterFileInput {
   destinationFolder: string;
@@ -96,6 +97,13 @@ export interface ValidationResult {
   needsRemoteRoot: number;
 }
 
+export interface FileExternalizerServiceOptions {
+  /** The cache location chosen on this computer (Obsidian's per-computer storage); empty for the default. */
+  cacheLocation?: string;
+  /** A cache folder to use as it is, skipping the checks on a chosen location. For tests. */
+  cacheRoot?: string;
+}
+
 export class FileExternalizerService {
   readonly provider: StorageProvider;
   private readonly inProgress = new Map<string, Promise<unknown>>();
@@ -104,8 +112,31 @@ export class FileExternalizerService {
     private readonly app: App,
     private readonly settings: FileExternalizerSettings = DEFAULT_SETTINGS,
     provider?: StorageProvider,
+    private readonly options: FileExternalizerServiceOptions = {},
   ) {
     this.provider = provider || new ProtonDriveCliProvider({ cliPath: settings.protonCliPath });
+  }
+
+  /** This vault's cache folder on this computer: the location chosen here, or the default. Never in the vault. */
+  cacheRoot(): string {
+    if (this.options.cacheRoot) return this.options.cacheRoot;
+    return resolveCacheRoot(this.options.cacheLocation ?? '', vaultIdentity(this.app));
+  }
+
+  keptEditsFolder(): string {
+    return this.cache().keptEditsRoot();
+  }
+
+  /**
+   * Moves the cache folder versions before 0.4.0 kept inside the vault (the old "Cache folder" setting) into the
+   * cache folder outside it. Returns null when there is nothing to move.
+   */
+  async moveVaultCache(): Promise<(VaultCacheMove & { from: string; to: string }) | null> {
+    const folder = this.settings.cacheFolder.replace(/^\/+|\/+$/g, '');
+    if (!folder || folder.split('/').includes('..')) return null;
+    const from = path.join(getVaultPath(this.app), folder);
+    const moved = await this.cache().adoptVaultCache(from, path.normalize(folder));
+    return moved && { ...moved, from: folder, to: this.cacheRoot() };
   }
 
   async checkSetup(): Promise<SetupStatus> {
@@ -134,7 +165,7 @@ export class FileExternalizerService {
     const remotePath = joinRemotePath(remoteFolder, uploadFilename);
     // Refuses a destination whose cache path would leave the cache folder before anything is uploaded. Later cache
     // writes can still fail after the upload; the file is then in storage without a note.
-    const cache = this.cache(vaultPath);
+    const cache = this.cache();
     cache.assertInsideCache(cache.cachePathForRemote(remotePath));
 
     const uploaded = await this.provider.uploadFile({
@@ -199,8 +230,7 @@ export class FileExternalizerService {
   }
 
   private async openRemoteFile(remotePath: string, open: boolean, options: OpenExternalFileOptions): Promise<OpenExternalFileResult> {
-    const vaultPath = getVaultPath(this.app);
-    const cache = this.cache(vaultPath);
+    const cache = this.cache();
     const cachePath = cache.cachePathForRemote(remotePath);
     const result: OpenExternalFileResult = {
       cacheHit: false,
@@ -259,8 +289,9 @@ export class FileExternalizerService {
       }
       // Checked now, right before replacing, so an edit saved during the download is kept too.
       result.refreshed = fs.existsSync(cachePath);
+      const sha256 = await cache.fingerprint(downloaded);
       result.keptLocalCopy = await cache.replace(remotePath, cachePath, downloaded, tempDir);
-      await cache.recordEntry(remotePath, cachePath, remoteTime);
+      await cache.recordEntry(remotePath, cachePath, remoteTime, sha256);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -274,14 +305,16 @@ export class FileExternalizerService {
     await this.provider.renameFolder(oldPath, newName);
     const newPath = joinRemotePath(parentRemotePath(oldPath, this.settings.remoteRoot), newName);
     const changed = await this.updateVaultPathReferences(oldPath, newPath);
-    await this.cache(getVaultPath(this.app)).remapFolder(oldPath, newPath);
+    // Storage and the notes have changed by now; a cache problem only means some files download again.
+    await this.cache().remapFolder(oldPath, newPath).catch(warnCacheCleanup);
     return changed;
   }
 
   async trashFolder(folderPath: string): Promise<number> {
     if (!this.settings.remoteRoot) throw new Error('File Externalizer remote root is not configured.');
     await this.provider.trashFolder(folderPath);
-    await this.cache(getVaultPath(this.app)).removeFolder(folderPath);
+    // The folder is gone from storage, so its notes are marked missing even if clearing the cache fails.
+    await this.cache().removeFolder(folderPath).catch(warnCacheCleanup);
     return this.markDeletedFolderNotes(folderPath);
   }
 
@@ -382,8 +415,8 @@ export class FileExternalizerService {
     return this.provider.classifyError?.(error) ?? 'unavailable';
   }
 
-  private cache(vaultPath: string): CacheService {
-    return new CacheService(vaultPath, this.settings.cacheFolder, this.settings.remoteRoot);
+  private cache(): CacheService {
+    return new CacheService(this.cacheRoot(), this.settings.remoteRoot);
   }
 }
 
@@ -399,7 +432,18 @@ function sameTime(a: string, b: string): boolean {
   return !Number.isNaN(left) && !Number.isNaN(right) && left === right;
 }
 
-function openFile(filePath: string): void {
+function warnCacheCleanup(error: unknown): void {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  console.warn(`File Externalizer could not update its cache folder${code ? ` (${code})` : ''}; the files will download again when opened.`);
+}
+
+function vaultIdentity(app: App): VaultIdentity {
+  const vaultPath = getVaultPath(app);
+  const id = (app as App & { appId?: unknown }).appId;
+  return { id: typeof id === 'string' ? id : '', name: app.vault.getName?.() ?? path.basename(vaultPath), path: vaultPath };
+}
+
+export function openFile(filePath: string): void {
   if (process.platform === 'darwin') {
     spawnSync(fs.existsSync('/usr/bin/open') ? '/usr/bin/open' : 'open', [filePath], { stdio: 'ignore' });
     return;
