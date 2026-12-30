@@ -76,11 +76,29 @@ When you choose a file to register, the plugin guesses its document type from th
 
 ## Sharing a vault with a team
 
-Notes travel with the vault (for example through git); the files themselves live in the shared storage.
+```mermaid
+flowchart TD
+  note["A note in the vault holds the file's path relative to the remote root"] --> git["The note reaches teammates through the vault's sync, for example git"]
+  git --> resolve["Each computer adds its own remote root to the path"]
+  resolve --> check["Opening the note asks storage for the file's modified time"]
+  check --> fresh{"Is the cached copy that version?"}
+  fresh -- "yes" --> open["Open the cached copy"]
+  fresh -- "no, or not cached yet" --> download["Download into a temporary folder"]
+  download --> edited{"Was the cached copy edited here?"}
+  edited -- "yes" --> keep["Move it to the cache's Kept edits folder"]
+  edited -- "no" --> replace["Replace the cached copy"]
+  keep --> replace
+  replace --> open
+```
 
-- **Paths in notes are relative to the remote root.** `remote_path` and `storage_folder` hold paths such as `Projects/Acme/plan.pdf`, so a note works on every computer even when people reach the shared storage through different roots. Notes written by earlier versions hold full paths; they keep working, and are switched to relative paths when a folder rename touches them.
-- **Opening a cached file checks for a newer version.** The plugin asks storage for the file's modified time and downloads again when it changed. If storage cannot be reached, the cached copy opens and a notice says so.
-- **Edits to cached files are not uploaded.** If a cached copy was edited and a newer version arrives, the edited copy is renamed to `<name> (local copy YYYY-MM-DD HHmm).<ext>` next to it instead of being overwritten.
+Notes travel with the vault; the files themselves live in the shared storage, and each computer keeps its own cache of the files it opened.
+
+- **Set Remote root on every computer.** Paths in notes (`remote_path`, `storage_folder`) are relative to it, such as `Projects/Acme/plan.pdf`, so a note works for everyone even when each person reaches the shared storage through a different root. Without a root, notes with relative paths don't open, and validation skips them instead of marking them missing.
+- **Update everyone before anyone registers files.** Versions before 0.4.0 can't read relative paths, so a note registered with 0.4.0 doesn't open for a teammate still on 0.3.0.
+- **Notes from earlier versions hold full paths.** They open only on computers that reach storage through the same root as whoever registered them. A folder rename that touches one switches it to relative paths.
+- **Keep the cache out of the vault's sync.** The cache folder (set in Settings) holds downloaded files and the edited copies the plugin kept. Add it to the vault's `.gitignore`, or whatever your sync uses to leave files out, so files don't reach people who can't see them in storage.
+- **Opening a cached file checks for a newer version.** If storage can't be reached, or the download fails, the cached copy opens unchanged and a notice says why. If the file is gone from storage, the notice says that instead.
+- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in the cache folder, named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. Renaming or trashing a storage folder never touches `Kept edits`.
 
 ## Commands
 

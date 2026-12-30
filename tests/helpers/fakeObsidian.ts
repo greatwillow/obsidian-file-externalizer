@@ -86,6 +86,8 @@ export class FakeProvider implements StorageProvider {
   readonly folders = new Set<string>();
   readonly calls: string[] = [];
   statError: ((remotePath: string) => Error | null) | null = null;
+  /** Runs while a download is in progress, before it returns; an error it throws fails the download. */
+  duringDownload: ((remotePath: string) => void) | null = null;
   checkSetup?: (remoteRoot: string) => Promise<SetupStatus>;
   login?: (onUrl?: (url: string) => void) => Promise<LoginResult>;
 
@@ -104,6 +106,7 @@ export class FakeProvider implements StorageProvider {
     if (!file) throw new Error(`not found: ${remotePath}`);
     const target = path.join(destinationFolder, path.basename(remotePath));
     fs.writeFileSync(target, file.content);
+    this.duringDownload?.(remotePath);
     return { path: target, size: file.content.length, modifiedTime: file.modifiedTime };
   }
 

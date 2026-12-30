@@ -63,13 +63,33 @@ export function toNoteRemotePath(fullPath: string, remoteRoot: string): string {
 }
 
 /**
- * The full path for a path read from a note. Notes written before relative paths hold full paths
- * (they start with `/` or with the root itself), which are used as they are.
+ * Whether a path read from a note is a full path, as notes written before relative paths hold.
+ * A full path starts with `/`, or with the root when the root itself can't be mistaken for a folder name
+ * (it starts with `/` or names a remote or drive, like `team:Files` or `C:`). Anything else is relative,
+ * so with a root like `Shared`, the relative `Shared/plan.pdf` stays a file in `Shared/Shared`.
+ */
+function isFullNotePath(value: string, root: string): boolean {
+  if (value.startsWith('/')) return true;
+  if (!root || !(root.startsWith('/') || /^[^/]+:/.test(root))) return false;
+  return descendantOrSame(value, root);
+}
+
+/** True when a note's path is relative but this computer has no remote root to resolve it against. */
+export function needsRemoteRoot(storedPath: string, remoteRoot: string): boolean {
+  const value = String(storedPath || '').trim();
+  return !remoteRoot.replace(/\/+$/g, '') && !isFullNotePath(value, '');
+}
+
+/**
+ * The full path for a path read from a note. Full paths from older notes are used as they are.
+ * A relative path can't be resolved without a remote root: then this returns an empty string,
+ * and callers check needsRemoteRoot first when they need to tell the person.
  */
 export function resolveNoteRemotePath(storedPath: string, remoteRoot: string): string {
   const value = String(storedPath || '').trim().replace(/\/+$/g, '');
   const root = remoteRoot.replace(/\/+$/g, '');
-  if (!root || value.startsWith('/') || descendantOrSame(value, root)) return value;
+  if (isFullNotePath(value, root)) return value;
+  if (!root) return '';
   if (!value) return root;
   return joinRemotePath(root, value);
 }
@@ -85,7 +105,8 @@ export function safeRelativeRemotePath(remotePath: string, remoteRoot: string): 
     .replace(rootPattern || /^/, '')
     .replace(/^\/+/, '')
     .split('/')
-    .map((part) => part.replace(/[\\:*?"<>|]/g, '-'))
+    // `.` and `..` would climb out of the cache folder: a path in a note comes from whoever wrote the note.
+    .map((part) => (part === '.' || part === '..' ? '_' : part.replace(/[\\:*?"<>|]/g, '-')))
     .join('/');
 }
 

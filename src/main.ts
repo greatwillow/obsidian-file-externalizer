@@ -1,6 +1,7 @@
 import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
 import { findExternalFileNote } from './platform/obsidianVault';
+import { KEPT_EDITS_FOLDER } from './services/cacheService';
 import { FileExternalizerService, OpenExternalFileResult } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
 import { FileExternalizerSettingTab } from './ui/settingsTab';
@@ -91,10 +92,12 @@ export default class FileExternalizerPlugin extends Plugin {
     try {
       const result = await this.service.openExternalFile(noteFile, true, { forceRefresh });
       progress.hide();
-      new Notice(openResultMessage(result), result.keptLocalCopy || result.remoteCheckFailed ? 10000 : undefined);
+      const important = result.keptLocalCopy || result.remoteCheckFailed || result.refreshFailed;
+      new Notice(openResultMessage(result, this.settings.cacheFolder), important ? 10000 : undefined);
     } catch (error) {
       progress.hide();
-      new Notice(`${commandName} failed. See developer console.`);
+      const message = error instanceof Error && error.message.startsWith('Set Remote root') ? error.message : 'See developer console.';
+      new Notice(`${commandName} failed. ${message}`, 10000);
       console.error(`${commandName} failed:`, error);
     }
   }
@@ -106,7 +109,9 @@ export default class FileExternalizerPlugin extends Plugin {
     try {
       const result = await this.service.validateExternalFileNotes();
       progress.hide();
-      new Notice(`External-file validation complete: ${result.found} found, ${result.missing} missing, ${result.changed} notes updated${result.errors ? `, ${result.errors} errors skipped` : ''}.`);
+      const rootHint = result.errors && !this.settings.remoteRoot
+        ? '\nNotes with relative paths were skipped: set Remote root in Settings → File Externalizer.' : '';
+      new Notice(`External-file validation complete: ${result.found} found, ${result.missing} missing, ${result.changed} notes updated${result.errors ? `, ${result.errors} errors skipped` : ''}.${rootHint}`);
     } catch (error) {
       progress.hide();
       new Notice('Validate External File Notes failed. See developer console.');
@@ -115,9 +120,15 @@ export default class FileExternalizerPlugin extends Plugin {
   }
 }
 
-function openResultMessage(result: OpenExternalFileResult): string {
+function openResultMessage(result: OpenExternalFileResult, cacheFolder: string): string {
+  if (result.remoteMissing) {
+    return 'The file is no longer in storage. Opened the cached copy.';
+  }
   if (result.remoteCheckFailed) {
     return 'Opened the cached copy. Could not reach storage to check for a newer version.';
+  }
+  if (result.refreshFailed) {
+    return 'Opened the cached copy. Storage has a newer version, but downloading it failed. Try again later.';
   }
   const lines = [
     result.cacheHit ? 'Opened cached external file.'
@@ -125,7 +136,7 @@ function openResultMessage(result: OpenExternalFileResult): string {
         : 'Downloaded and opened external file.',
   ];
   if (result.keptLocalCopy) {
-    lines.push(`Your edited copy was kept as "${result.keptLocalCopy.split(/[\\/]/).pop()}". Edits to cached files are not uploaded.`);
+    lines.push(`Your edited copy was kept as "${result.keptLocalCopy.split(/[\\/]/).pop()}" in "${cacheFolder}/${KEPT_EDITS_FOLDER}". Edits to cached files are not uploaded.`);
   }
   return lines.join('\n');
 }

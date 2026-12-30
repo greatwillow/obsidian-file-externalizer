@@ -94,12 +94,14 @@ export function updateExternalFileTextForFolderRename(
 
   // Full paths anywhere in the note (older notes, links in the body) are rewritten in place.
   let replaced = replacePathPrefix(text, oldPath, newPath);
-  // The body's storage folder line holds a relative path in newer notes.
-  const oldRel = toNoteRemotePath(oldPath, remoteRoot);
-  const newRel = toNoteRemotePath(newPath, remoteRoot);
-  replaced = replaced.replace(/^Storage folder: `([^`]*)`$/m, (line, value: string) => (
-    oldRel && descendantOrSame(value, oldRel) ? storageFolderLine(newRel + value.slice(oldRel.length)) : line
-  ));
+  // The plugin's own storage folder line is written afresh, relative, from the same value as storage_folder,
+  // so an older note's line doesn't keep the full path (and the root of whoever renamed the folder).
+  replaced = replaced.replace(/^Storage folder: `([^`]*)`$/m, (line, value: string) => {
+    const full = resolveNoteRemotePath(value, remoteRoot);
+    if (!full) return line;
+    const moved = movedPath(full, oldPath, newPath);
+    return descendantOrSame(moved, newPath) ? storageFolderLine(toNoteRemotePath(moved, remoteRoot)) : line;
+  });
 
   const newStorage = oldStorage ? movedPath(oldStorage, oldPath, newPath) : '';
   const newRemote = oldRemote ? movedPath(oldRemote, oldPath, newPath) : '';
@@ -132,6 +134,8 @@ export function markExternalFileTextMissing(
   remoteRoot = '',
 ): string {
   const fm = parseFrontmatter(text);
+  // Only the plugin's own notes: other notes may use storage_folder or status for something else.
+  if (fm.type !== 'external-file') return text;
   const storedRemote = fm.remote_path || fm.proton_path || '';
   const storage = 'storage_folder' in fm ? resolveNoteRemotePath(fm.storage_folder, remoteRoot) : '';
   const remote = storedRemote ? resolveNoteRemotePath(storedRemote, remoteRoot) : '';

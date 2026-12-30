@@ -219,7 +219,7 @@ test('folder rename into a new context updates context_type too', () => {
 });
 
 test('markExternalFileTextMissing matches a single file path and ignores unrelated notes', () => {
-  const input = `---\nstatus: active\nremote_path: "${root}/a.pdf"\n---\n`;
+  const input = `---\ntype: external-file\nstatus: active\nremote_path: "${root}/a.pdf"\n---\n`;
   const fm = parseFrontmatter(markExternalFileTextMissing(input, `${root}/a.pdf`, '2026-09-30', 'Gone'));
   assert.equal(fm.status, 'missing');
   assert.equal(fm.missing_reason, 'Gone');

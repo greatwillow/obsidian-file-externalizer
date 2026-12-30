@@ -13,6 +13,7 @@ import {
   deriveContextType,
   joinRemotePath,
   parentRemotePath,
+  needsRemoteRoot,
   replacePathPrefix,
   resolveNoteRemotePath,
   toNoteRemotePath,
@@ -46,15 +47,21 @@ export interface OpenExternalFileOptions {
 export interface OpenExternalFileResult {
   /** True when the cached copy was used without downloading. */
   cacheHit: boolean;
-  /** Where an edited cached copy was moved before a newer version replaced it, if that happened. */
+  /** Where an edited cached copy was moved (in the cache's "Kept edits" folder) before a newer version replaced it. */
   keptLocalCopy: string | null;
   opened: string;
   /** True when a cached copy existed but a newer version (or a forced refresh) replaced it. */
   refreshed: boolean;
-  /** True when storage could not be reached to check for a newer version, so the cached copy was used. */
+  /** True when storage had a newer version but downloading it failed, so the cached copy was used, unchanged. */
+  refreshFailed: boolean;
+  /** True when storage could not be asked for the file's version, so the cached copy was used. */
   remoteCheckFailed: boolean;
+  /** True when, in either case above, storage said the file is no longer there. */
+  remoteMissing: boolean;
   remotePath: string;
 }
+
+const REMOTE_ROOT_NEEDED = 'Set Remote root in Settings → File Externalizer first: this note stores its path relative to it.';
 
 export interface ValidationResult {
   changed: number;
@@ -145,6 +152,7 @@ export class FileExternalizerService {
     const fm = parseFrontmatter(text);
     const storedPath = fm.remote_path || fm.proton_path;
     if (!storedPath) throw new Error('Active note has no remote_path property.');
+    if (needsRemoteRoot(storedPath, this.settings.remoteRoot)) throw new Error(REMOTE_ROOT_NEEDED);
     const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
 
     const cache = this.cache(vaultPath);
@@ -154,61 +162,72 @@ export class FileExternalizerService {
       keptLocalCopy: null,
       opened: cachePath,
       refreshed: false,
+      refreshFailed: false,
       remoteCheckFailed: false,
+      remoteMissing: false,
       remotePath,
     };
 
-    if (fs.existsSync(cachePath)) {
-      const entry = cache.readIndex()[remotePath];
-      let remoteTime: string | null = null;
-      try {
-        remoteTime = (await this.provider.stat(remotePath)).modifiedTime;
-      } catch (error) {
-        if (options.forceRefresh) throw error;
-        // Offline, signed out, or the file is gone from storage: the cached copy is still useful.
-        console.warn(`Could not check ${remotePath} for a newer version:`, error);
-        result.remoteCheckFailed = true;
-      }
+    cache.assertInsideCache(cachePath);
+    const cached = fs.existsSync(cachePath);
+    const useCache = (why: 'check' | 'download', error: unknown): OpenExternalFileResult => {
+      // Offline, signed out, or the file is gone from storage: the cached copy is still useful.
+      console.warn(`Could not ${why === 'check' ? 'check storage for a newer version' : 'download the newer version'}:`, errorMessage(error));
+      result.cacheHit = true;
+      result.remoteCheckFailed = why === 'check';
+      result.refreshFailed = why === 'download';
+      result.remoteMissing = isMissingRemotePathError(error);
+      if (open) openFile(cachePath);
+      return result;
+    };
 
-      const stale = remoteTime !== null && (options.forceRefresh || !entry || !sameTime(entry.remoteTime, remoteTime));
-      if (!stale) {
+    // The version in storage, read before downloading: if it changes during the download, the next open sees a
+    // newer time than the one recorded and downloads again, instead of trusting bytes it can't match to a version.
+    let remoteTime: string;
+    try {
+      remoteTime = (await this.provider.stat(remotePath)).modifiedTime;
+    } catch (error) {
+      if (!cached || options.forceRefresh) throw error;
+      return useCache('check', error);
+    }
+
+    if (cached) {
+      const entry = cache.readIndex()[remotePath];
+      if (!options.forceRefresh && entry && sameTime(entry.remoteTime, remoteTime)) {
         result.cacheHit = true;
         if (open) openFile(cachePath);
         return result;
       }
-
-      if (!entry || editedSinceCached(cachePath, entry.cachedAt)) {
-        result.keptLocalCopy = moveAside(cachePath);
-      }
-      result.refreshed = true;
     }
 
-    await this.downloadToCache(cache, vaultPath, remotePath, cachePath);
+    // Download beside the cache first; the cached file stays as it is until the new one is ready.
+    fs.mkdirSync(cache.cacheRoot(), { recursive: true });
+    const tempDir = fs.mkdtempSync(path.join(cache.cacheRoot(), '.download-'));
+    try {
+      let downloaded: string;
+      try {
+        downloaded = (await this.provider.downloadFile(remotePath, tempDir)).path;
+      } catch (error) {
+        if (!cached || options.forceRefresh) throw error;
+        return useCache('download', error);
+      }
+      // Checked now, right before replacing, so an edit saved during the download is kept too.
+      if (fs.existsSync(cachePath)) {
+        if (cache.editedSinceRecorded(remotePath, cachePath)) result.keptLocalCopy = cache.keepEditedCopy(cachePath);
+        result.refreshed = true;
+      }
+      cache.install(downloaded, cachePath);
+      cache.recordEntry(remotePath, cachePath, remoteTime);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
     if (open) openFile(cachePath);
     return result;
   }
 
-  private async downloadToCache(cache: CacheService, vaultPath: string, remotePath: string, cachePath: string): Promise<void> {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    const tempDir = fs.mkdtempSync(path.join(cache.cacheRoot(), '.download-'));
-    try {
-      const downloaded = await this.provider.downloadFile(remotePath, tempDir);
-      const info = await this.provider.stat(remotePath);
-      fs.rmSync(cachePath, { force: true });
-      fs.renameSync(downloaded.path, cachePath);
-      const index = cache.readIndex();
-      index[remotePath] = {
-        cachePath: path.relative(vaultPath, cachePath),
-        remoteTime: info.modifiedTime,
-        cachedAt: new Date().toISOString(),
-      };
-      cache.writeIndex(index);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  }
-
   async renameFolder(oldPath: string, newName: string): Promise<number> {
+    // Without a root, notes with relative paths couldn't be matched, so storage would change and they wouldn't.
+    if (!this.settings.remoteRoot) throw new Error('File Externalizer remote root is not configured.');
     await this.provider.renameFolder(oldPath, newName);
     const newPath = joinRemotePath(parentRemotePath(oldPath, this.settings.remoteRoot), newName);
     const changed = await this.updateVaultPathReferences(oldPath, newPath);
@@ -217,6 +236,7 @@ export class FileExternalizerService {
   }
 
   async trashFolder(folderPath: string): Promise<number> {
+    if (!this.settings.remoteRoot) throw new Error('File Externalizer remote root is not configured.');
     await this.provider.trashFolder(folderPath);
     this.cache(getVaultPath(this.app)).removeFolder(folderPath);
     return this.markDeletedFolderNotes(folderPath);
@@ -274,6 +294,12 @@ export class FileExternalizerService {
       const fm = parseFrontmatter(text);
       const storedPath = fm.remote_path || fm.proton_path;
       if (fm.type !== 'external-file' || !storedPath) continue;
+      if (needsRemoteRoot(storedPath, this.settings.remoteRoot)) {
+        // Asking storage for a bare relative path would wrongly report the file missing.
+        errors += 1;
+        console.warn(`Could not validate ${file.path}: ${REMOTE_ROOT_NEEDED}`);
+        continue;
+      }
       const remotePath = resolveNoteRemotePath(storedPath, this.settings.remoteRoot);
       try {
         await this.provider.stat(remotePath);
@@ -312,30 +338,17 @@ export class FileExternalizerService {
   }
 }
 
-/** Compares two modified times, allowing for providers that round to the second. */
+/** Compares two modified times as instants, at the precision storage reports them. */
 function sameTime(a: string, b: string): boolean {
   const left = Date.parse(a);
   const right = Date.parse(b);
   if (Number.isNaN(left) || Number.isNaN(right)) return a === b;
-  return Math.abs(left - right) < 1000;
+  return left === right;
 }
 
-/** True when the cached file changed after it was downloaded, meaning someone edited it locally. */
-function editedSinceCached(cachePath: string, cachedAt: string): boolean {
-  const cachedAtMs = Date.parse(cachedAt);
-  if (Number.isNaN(cachedAtMs)) return true;
-  return fs.statSync(cachePath).mtimeMs > cachedAtMs + 2000;
-}
-
-/** Renames a file to "<name> (local copy YYYY-MM-DD HHmm).<ext>" next to it and returns the new path. */
-function moveAside(filePath: string): string {
-  const ext = path.extname(filePath);
-  const base = filePath.slice(0, filePath.length - ext.length);
-  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '');
-  let target = `${base} (local copy ${stamp})${ext}`;
-  for (let n = 2; fs.existsSync(target); n += 1) target = `${base} (local copy ${stamp} ${n})${ext}`;
-  fs.renameSync(filePath, target);
-  return target;
+/** The error's first line, without the rest of the provider's output. */
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).split('\n')[0];
 }
 
 function openFile(filePath: string): void {
