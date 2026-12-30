@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -6,6 +7,14 @@ import path from 'node:path';
 export const CACHE_LOCATION_KEY = 'file-externalizer-cache-location';
 
 const APP_FOLDER = 'obsidian-file-externalizer';
+
+/** A cache location that can't be used, with a message safe to show. */
+export class CacheLocationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CacheLocationError';
+  }
+}
 
 export interface VaultIdentity {
   /** Obsidian's id for the vault, which stays the same when the vault folder moves. */
@@ -48,20 +57,61 @@ export function vaultFolderName(vault: VaultIdentity): string {
  */
 export function resolveCacheRoot(chosen: string, vault: VaultIdentity, home: string = os.homedir()): string {
   const trimmed = chosen.trim();
-  if (!trimmed) return defaultCacheRoot(vault);
-  const expanded = trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
-    ? path.join(home, trimmed.slice(1))
-    : trimmed;
-  if (!path.isAbsolute(expanded)) throw new Error('The cache location must be a full path, such as ~/File Externalizer Cache.');
-  const resolved = path.resolve(expanded);
-  if (isInside(resolved, path.resolve(vault.path)) || isInside(path.resolve(vault.path), resolved)) {
-    throw new Error('The cache location must be outside the vault, so git and vault sync never pick up cached files.');
+  let resolved: string;
+  if (!trimmed) {
+    resolved = findRenamedVaultFolder(defaultCacheRoot(vault), vault);
+  } else {
+    const expanded = trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+      ? path.join(home, trimmed.slice(1))
+      : trimmed;
+    if (!path.isAbsolute(expanded)) throw new CacheLocationError('The cache location must be a full path, such as ~/File Externalizer Cache.');
+    resolved = path.resolve(expanded);
+    if (resolved === path.parse(resolved).root) throw new CacheLocationError('The cache location can\'t be the top of a disk.');
+  }
+  // Compared after links are followed, for the default too, so no spelling or link can put the cache in the vault.
+  const real = realPathSoFar(resolved);
+  const vaultReal = realPathSoFar(vault.path);
+  if (isInside(real, vaultReal) || isInside(vaultReal, real)) {
+    throw new CacheLocationError('The cache location must be outside the vault, so git and vault sync never pick up cached files.');
   }
   return resolved;
 }
 
+/**
+ * When the vault was renamed, its cache folder still carries the old name but the same id: that folder is used,
+ * so kept edits and cached files aren't left behind.
+ */
+export function findRenamedVaultFolder(expected: string, vault: VaultIdentity): string {
+  if (!vault.id || fs.existsSync(expected)) return expected;
+  const parent = path.dirname(expected);
+  const suffix = ` ${vault.id.slice(0, 8)}`;
+  try {
+    const match = fs.readdirSync(parent).find((name) => name.endsWith(suffix));
+    return match ? path.join(parent, match) : expected;
+  } catch {
+    return expected;
+  }
+}
+
+/** The path with links followed as far as it exists, the rest added as written. */
+function realPathSoFar(filePath: string): string {
+  let existing = path.resolve(filePath);
+  const rest: string[] = [];
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
+    rest.unshift(path.basename(existing));
+    existing = path.dirname(existing);
+  }
+  try {
+    return path.join(fs.realpathSync.native(existing), ...rest);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+/** Letter case is ignored only where the disk usually ignores it (macOS and Windows). */
 function isInside(child: string, parent: string): boolean {
-  const a = child.toLowerCase();
-  const b = parent.toLowerCase();
+  const fold = process.platform === 'darwin' || process.platform === 'win32';
+  const a = fold ? child.toLowerCase() : child;
+  const b = fold ? parent.toLowerCase() : parent;
   return a === b || a.startsWith(`${b}${path.sep}`);
 }

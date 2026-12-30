@@ -1,7 +1,7 @@
 import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
 import fs from 'node:fs';
-import { CACHE_LOCATION_KEY } from './platform/cacheLocation';
+import { CACHE_LOCATION_KEY, CacheLocationError } from './platform/cacheLocation';
 import { findExternalFileNote } from './platform/obsidianVault';
 import { FileExternalizerService, openFile, OpenExternalFileResult, StorageError } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
@@ -72,13 +72,24 @@ export default class FileExternalizerPlugin extends Plugin {
 
   /** The cache location chosen on this computer, kept in Obsidian's per-computer storage, never in data.json. */
   cacheLocation(): string {
-    const value: unknown = this.app.loadLocalStorage(CACHE_LOCATION_KEY);
+    const value: unknown = typeof this.app.loadLocalStorage === 'function'
+      ? this.app.loadLocalStorage(CACHE_LOCATION_KEY)
+      : window.localStorage.getItem(this.fallbackStorageKey());
     return typeof value === 'string' ? value : '';
   }
 
   setCacheLocation(value: string): void {
-    this.app.saveLocalStorage(CACHE_LOCATION_KEY, value.trim() || null);
+    const trimmed = value.trim();
+    // Obsidian before 1.8.7 has no per-vault storage: the browser storage, keyed by vault, is per computer too.
+    if (typeof this.app.saveLocalStorage === 'function') this.app.saveLocalStorage(CACHE_LOCATION_KEY, trimmed || null);
+    else if (trimmed) window.localStorage.setItem(this.fallbackStorageKey(), trimmed);
+    else window.localStorage.removeItem(this.fallbackStorageKey());
     this.rebuildService();
+  }
+
+  private fallbackStorageKey(): string {
+    const id = (this.app as unknown as { appId?: unknown }).appId;
+    return `${CACHE_LOCATION_KEY}:${typeof id === 'string' ? id : this.app.vault.getName()}`;
   }
 
   /** Settings changes (remote root, CLI path, ...) take effect without restarting Obsidian. */
@@ -90,11 +101,12 @@ export default class FileExternalizerPlugin extends Plugin {
     if (!this.service) return;
     try {
       const moved = await this.service.moveVaultCache();
-      if (!moved || moved.moved + moved.kept + moved.leftBehind === 0) return;
-      const lines = [`File Externalizer moved its cache out of the vault, to ${moved.to}.`];
+      // Only when something moved, so leftovers don't bring the notice back at every start.
+      if (!moved || moved.moved + moved.kept === 0) return;
+      const lines = [`File Externalizer moved ${plural(moved.moved + moved.kept, 'cached file')} out of the vault, into this computer's cache folder (see Settings → File Externalizer).`];
       if (moved.kept) lines.push(`${plural(moved.kept, 'file')} that clashed with the new cache went to Kept edits.`);
-      if (moved.leftBehind) lines.push(`${plural(moved.leftBehind, 'link')} or special files stayed in "${moved.from}"; move or delete them yourself.`);
-      lines.push(`If git tracked "${moved.from}", run: git rm -r --cached "${moved.from}" and commit.`);
+      if (moved.leftBehind) lines.push(`${plural(moved.leftBehind, 'item')} the plugin didn't put there stayed in the old cache folder, "${moved.from}".`);
+      lines.push('If git tracked the old cache folder, stop tracking it with git rm -r --cached on that folder, then commit.');
       new Notice(lines.join('\n'), 0);
     } catch (error) {
       new Notice('File Externalizer could not move its cache out of the vault. See developer console.', 10000);
@@ -147,7 +159,8 @@ export default class FileExternalizerPlugin extends Plugin {
       progress.hide();
       // A storage failure is reported by its kind only: the provider's own error names the tool's path and the
       // storage path, which shouldn't end up in a console log someone shares for support.
-      const shown = error instanceof StorageError || (error instanceof Error && error.message.startsWith('Set Remote root'));
+      const shown = error instanceof StorageError || error instanceof CacheLocationError
+        || (error instanceof Error && error.message.startsWith('Set Remote root'));
       new Notice(`${commandName} failed. ${shown ? (error as Error).message : 'See developer console.'}`, 10000);
       console.error(`${commandName} failed:`, safeError(error));
     }
@@ -167,7 +180,7 @@ export default class FileExternalizerPlugin extends Plugin {
     } catch (error) {
       progress.hide();
       new Notice('Validate External File Notes failed. See developer console.');
-      console.error('Validate External File Notes failed:', error);
+      console.error('Validate External File Notes failed:', safeError(error));
     }
   }
 }
@@ -180,11 +193,12 @@ function plural(count: number, word: string): string {
  * What to log for a failure: a storage failure's kind, or a file-system error's code and operation. Neither names
  * the tool's path or a file's path, which can hold the person's account name and private file names.
  */
-function safeError(error: unknown): unknown {
-  if (error instanceof StorageError) return error.message;
+function safeError(error: unknown): string {
   const fsError = error as NodeJS.ErrnoException;
   if (fsError?.code && fsError.syscall) return `${fsError.code} during ${fsError.syscall}`;
-  return error;
+  // The plugin's own messages name no paths; anything else is reported by its kind only.
+  if (error instanceof StorageError || error instanceof CacheLocationError) return error.message;
+  return error instanceof Error ? `${error.name}: ${error.message.split('\n')[0].slice(0, 200)}` : 'Unknown error';
 }
 
 function openResultMessage(result: OpenExternalFileResult): string {

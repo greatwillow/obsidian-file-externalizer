@@ -82,9 +82,23 @@ Each computer keeps its own cache of the files it opened, outside the vault, so 
 | Windows | `%LOCALAPPDATA%\obsidian-file-externalizer\<vault name> <id>` |
 | Linux | `$XDG_DATA_HOME/obsidian-file-externalizer/<vault name> <id>` (by default `~/.local/share/...`) |
 
-These are the systems' folders for an app's own data, which are never cleared automatically. **Cache location (this computer)** in Settings picks another folder, such as one on a larger disk. It is saved on that computer only, not in `data.json`, and must be outside the vault. Changing it doesn't move files already cached.
+These are the systems' folders for an app's own data, which are never cleared automatically. **Cache location (this computer)** in Settings picks another folder, such as one on a larger disk. It is saved on that computer only, not in `data.json`, and must be outside the vault, and either empty or a folder the plugin made. Changing it doesn't move files already cached. The cache folder is created readable only by your own account.
 
-Versions before 0.4.0 kept the cache inside the vault (`File Externalizer Cache` by default). On first start, 0.4.0 moves that folder's files, index and kept edits into the new cache and removes the old folder once it is empty. A file that would land on one already in the new cache goes to `Kept edits`, and links are left in place. If git tracked the old folder, the notice gives the `git rm -r --cached` command that stops tracking it.
+Versions before 0.4.0 kept the cache inside the vault (`File Externalizer Cache` by default). On first start, 0.4.0 moves it out:
+
+```mermaid
+flowchart TD
+  start["Obsidian starts with 0.4.0"] --> setting{"Is the old Cache folder setting a plain folder in the vault?<br/>Not the vault itself, .obsidian, .git, or the notes folder"}
+  setting -- "no" --> skip["Leave the vault alone"]
+  setting -- "yes" --> pick["Pick only files the old index records, and the old Kept edits folder"]
+  pick --> clash{"Is a file already at that place in the new cache?"}
+  clash -- "no" --> move["Move it there, with no edit baseline"]
+  clash -- "yes" --> kept["Move it to Kept edits instead"]
+  move --> tidy["Remove the old folder if nothing else is left in it"]
+  kept --> tidy
+```
+
+Files the plugin didn't put in that folder (notes, attachments, links) stay where they are. Moved files have no edit baseline, so the plugin treats them as possibly edited and never deletes one. If git tracked the old folder, stop tracking it with `git rm -r --cached` on that folder, then commit.
 
 When you choose a file to register, the plugin guesses its document type from the extension (`.pdf` is Documents, `.png` is Images, `.mp4` is Media, `.zip` is Archives). It only picks a type the vault has configured, otherwise it picks Other, and you can always change it.
 

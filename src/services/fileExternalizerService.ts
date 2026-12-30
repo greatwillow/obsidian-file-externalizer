@@ -132,9 +132,17 @@ export class FileExternalizerService {
    * cache folder outside it. Returns null when there is nothing to move.
    */
   async moveVaultCache(): Promise<(VaultCacheMove & { from: string; to: string }) | null> {
-    const folder = this.settings.cacheFolder.replace(/^\/+|\/+$/g, '');
-    if (!folder || folder.split('/').includes('..')) return null;
-    const from = path.join(getVaultPath(this.app), folder);
+    const folder = legacyCacheFolder(this.settings.cacheFolder, this.settings.externalNotesFolder);
+    if (!folder) return null;
+    const vaultPath = getVaultPath(this.app);
+    const from = path.join(vaultPath, folder);
+    // Every folder on the way must be a real folder inside the vault, never a link to somewhere else.
+    let current = vaultPath;
+    for (const part of folder.split('/')) {
+      current = path.join(current, part);
+      if (!fs.existsSync(current)) return null;
+      if (fs.lstatSync(current).isSymbolicLink()) return null;
+    }
     const moved = await this.cache().adoptVaultCache(from, path.normalize(folder));
     return moved && { ...moved, from: folder, to: this.cacheRoot() };
   }
@@ -306,7 +314,7 @@ export class FileExternalizerService {
     const newPath = joinRemotePath(parentRemotePath(oldPath, this.settings.remoteRoot), newName);
     const changed = await this.updateVaultPathReferences(oldPath, newPath);
     // Storage and the notes have changed by now; a cache problem only means some files download again.
-    await this.cache().remapFolder(oldPath, newPath).catch(warnCacheCleanup);
+    await Promise.resolve().then(() => this.cache().remapFolder(oldPath, newPath)).catch(warnCacheCleanup);
     return changed;
   }
 
@@ -314,7 +322,7 @@ export class FileExternalizerService {
     if (!this.settings.remoteRoot) throw new Error('File Externalizer remote root is not configured.');
     await this.provider.trashFolder(folderPath);
     // The folder is gone from storage, so its notes are marked missing even if clearing the cache fails.
-    await this.cache().removeFolder(folderPath).catch(warnCacheCleanup);
+    await Promise.resolve().then(() => this.cache().removeFolder(folderPath)).catch(warnCacheCleanup);
     return this.markDeletedFolderNotes(folderPath);
   }
 
@@ -430,6 +438,21 @@ function sameTime(a: string, b: string): boolean {
   const left = Date.parse(a);
   const right = Date.parse(b);
   return !Number.isNaN(left) && !Number.isNaN(right) && left === right;
+}
+
+/**
+ * The old in-vault cache folder from the pre-0.4.0 setting, as a clean vault-relative path, or null when it can't be
+ * a folder the plugin made: empty, the vault itself, outside the vault, Obsidian's or git's own folder, or a folder
+ * that holds or sits inside the external-notes folder.
+ */
+export function legacyCacheFolder(setting: string, externalNotesFolder: string): string | null {
+  const parts = setting.split(/[\\/]+/).filter((part) => part && part !== '.');
+  if (parts.length === 0 || parts.includes('..')) return null;
+  if (parts[0] === '.obsidian' || parts[0] === '.git' || parts[0] === '.trash') return null;
+  const folder = parts.join('/');
+  const notes = externalNotesFolder.split(/[\\/]+/).filter((part) => part && part !== '.').join('/');
+  if (notes && (folder === notes || notes.startsWith(`${folder}/`) || folder.startsWith(`${notes}/`))) return null;
+  return folder;
 }
 
 function warnCacheCleanup(error: unknown): void {

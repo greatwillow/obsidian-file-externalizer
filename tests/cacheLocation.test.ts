@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { defaultCacheRoot, resolveCacheRoot, vaultFolderName } from '../src/platform/cacheLocation';
+import { defaultCacheRoot, findRenamedVaultFolder, resolveCacheRoot, vaultFolderName } from '../src/platform/cacheLocation';
 import { CacheService } from '../src/services/cacheService';
 
 const vault = { id: '0123456789abcdef', name: 'Company', path: '/Users/someone/repos/company-knowledge' };
@@ -81,8 +81,12 @@ test('an old cache in the vault moves out with its index entries and kept edits,
 test('a file that would land on one already in the new cache goes to Kept edits, and links stay behind', async () => {
   const { tmp, oldRoot, cache } = tempDirs();
   try {
+    write(path.join(cache.cacheRoot(), '.file-externalizer-cache'), '');
     write(path.join(cache.cacheRoot(), 'a.pdf'), 'newer');
     write(path.join(oldRoot, 'a.pdf'), 'old, maybe edited');
+    write(path.join(oldRoot, '.cache-index.json'), JSON.stringify({
+      '/remote/a.pdf': { cachePath: path.join('File Externalizer Cache', 'a.pdf'), remoteTime: 't1', cachedAt: 'x' },
+    }));
     fs.symlinkSync(tmp, path.join(oldRoot, 'link'));
     const moved = await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache');
     assert.deepEqual(moved, { kept: 1, leftBehind: 1, moved: 0 });
@@ -102,8 +106,67 @@ test('an old cache folder that is itself a link is never followed', async () => 
     write(path.join(elsewhere, 'precious.txt'), 'precious');
     fs.rmSync(oldRoot, { recursive: true });
     fs.symlinkSync(elsewhere, oldRoot);
-    assert.deepEqual(await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache'), { kept: 0, leftBehind: 1, moved: 0 });
+    assert.deepEqual(await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache'), { kept: 0, leftBehind: 0, moved: 0 });
     assert.equal(fs.readFileSync(path.join(elsewhere, 'precious.txt'), 'utf8'), 'precious');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('only files the old index records, and old kept edits, leave the vault: notes sharing the folder stay', async () => {
+  const { tmp, oldRoot, cache } = tempDirs();
+  try {
+    write(path.join(oldRoot, 'a.pdf'), 'cached');
+    write(path.join(oldRoot, 'Meeting notes.md'), 'a note');
+    write(path.join(oldRoot, '.cache-index.json.pdf'), 'a cached file named like the index');
+    write(path.join(oldRoot, '.cache-index.json'), JSON.stringify({
+      '/remote/a.pdf': { cachePath: path.join('File Externalizer Cache', 'a.pdf'), remoteTime: 't1', cachedAt: 'x', size: 6, mtimeMs: 1, sha256: 'x' },
+    }));
+    const moved = await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache');
+    assert.deepEqual(moved, { kept: 0, leftBehind: 2, moved: 1 });
+    assert.equal(fs.readFileSync(path.join(oldRoot, 'Meeting notes.md'), 'utf8'), 'a note');
+    assert.equal(fs.readFileSync(path.join(oldRoot, '.cache-index.json.pdf'), 'utf8'), 'a cached file named like the index');
+    // The moved entry has no baseline: nothing from the vault can vouch that the file is unedited.
+    const entry = cache.readIndex()['/remote/a.pdf'];
+    assert.equal(entry.sha256, undefined);
+    assert.equal(await cache.editedSinceRecorded('/remote/a.pdf', path.join(cache.cacheRoot(), 'a.pdf')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('the old cache setting is never the vault, Obsidian\'s or git\'s folder, or the notes folder', async () => {
+  const { legacyCacheFolder } = await import('../src/services/fileExternalizerService');
+  assert.equal(legacyCacheFolder('File Externalizer Cache', 'External Files'), 'File Externalizer Cache');
+  assert.equal(legacyCacheFolder('/Caches/Files/', 'External Files'), 'Caches/Files');
+  for (const bad of ['', '.', '/', '..\\Shared', 'a/../..', '.obsidian/cache', '.git', 'External Files', 'External Files/Cache']) {
+    assert.equal(legacyCacheFolder(bad, 'External Files'), null, bad);
+  }
+  assert.equal(legacyCacheFolder('Stuff', 'Stuff/External Files'), null);
+});
+
+test('a cache location that already holds files the plugin did not put there is refused', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fe-claim-'));
+  try {
+    write(path.join(tmp, 'other', 'precious.txt'), 'precious');
+    const cache = new CacheService(path.join(tmp, 'other'), '/remote');
+    assert.throws(() => cache.makeTempDir(), /already holds other files/);
+    const fresh = new CacheService(path.join(tmp, 'fresh'), '/remote');
+    fresh.makeTempDir();
+    assert.equal(fs.existsSync(path.join(tmp, 'fresh', '.file-externalizer-cache')), true);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(tmp, 'fresh')).mode & 0o077, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a renamed vault keeps using its cache folder, found by the vault id', () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fe-rename-'));
+  try {
+    const old = path.join(tmp, 'Company 01234567');
+    fs.mkdirSync(old);
+    assert.equal(findRenamedVaultFolder(path.join(tmp, 'Renamed 01234567'), { ...vault, name: 'Renamed' }), old);
+    assert.equal(findRenamedVaultFolder(path.join(tmp, 'Other ffffffff'), { ...vault, id: 'ffffffff99' }), path.join(tmp, 'Other ffffffff'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

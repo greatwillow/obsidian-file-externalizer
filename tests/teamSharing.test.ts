@@ -669,6 +669,7 @@ test('registering refuses before uploading when the cache path would leave the c
   const dir = fs.mkdtempSync(path.join(vault.basePath, '..', 'local-'));
   try {
     fs.mkdirSync(path.join(vault.basePath, 'Cache'), { recursive: true });
+    fs.writeFileSync(cacheFile(vault, '.file-externalizer-cache'), '');
     fs.symlinkSync(outside, path.join(vault.basePath, 'Cache', 'Projects'));
     const local = path.join(dir, 'a.pdf');
     fs.writeFileSync(local, 'a');
@@ -690,6 +691,7 @@ test('a cache index that is a link to another file is refused, not written throu
     const target = path.join(outside, 'precious.txt');
     fs.writeFileSync(target, 'precious');
     fs.mkdirSync(path.join(vault.basePath, 'Cache'), { recursive: true });
+    fs.writeFileSync(cacheFile(vault, '.file-externalizer-cache'), '');
     fs.symlinkSync(target, cacheFile(vault, '.cache-index.json'));
     provider.addRemoteFile(`${root}/a.pdf`, 'v1');
     await assert.rejects(service.openExternalFile(vault.addNote('A.md', relativeNote('a.pdf', '')), false), /outside the cache|through a link/);
