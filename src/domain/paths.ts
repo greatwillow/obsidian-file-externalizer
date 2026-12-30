@@ -70,7 +70,8 @@ export function toNoteRemotePath(fullPath: string, remoteRoot: string): string {
 export const RELATIVE_PATHS_FIELD = 'paths_relative_to_remote_root';
 
 export function notePathsAreRelative(frontmatter: Record<string, string>): boolean {
-  return frontmatter[RELATIVE_PATHS_FIELD] === 'true';
+  // Any spelling YAML reads as true.
+  return /^true$/i.test(frontmatter[RELATIVE_PATHS_FIELD] ?? '');
 }
 
 /** True when a note's paths are relative but this computer has no remote root to resolve them against. */

@@ -143,7 +143,10 @@ function movedPath(fullPath: string, oldPath: string, newPath: string): string {
 /** The note body's storage folder line. A folder name with a backtick gets a longer code fence. */
 function storageFolderLine(folder: string): string {
   if (!folder) return 'Storage folder: top folder';
-  return folder.includes('`') ? `Storage folder: \`\` ${folder} \`\`` : `Storage folder: \`${folder}\``;
+  // A code span's fence must be longer than any run of backticks inside it.
+  const longestRun = Math.max(0, ...(folder.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(longestRun + 1);
+  return longestRun ? `Storage folder: ${fence} ${folder} ${fence}` : `Storage folder: \`${folder}\``;
 }
 
 export function markExternalFileTextMissing(

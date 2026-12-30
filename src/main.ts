@@ -2,7 +2,7 @@ import { Notice, Plugin } from 'obsidian';
 import { DEFAULT_SETTINGS, FileExternalizerSettings, normalizeSettings } from './settings';
 import { relative } from 'node:path';
 import { findExternalFileNote, getVaultPath } from './platform/obsidianVault';
-import { FileExternalizerService, OpenExternalFileResult } from './services/fileExternalizerService';
+import { FileExternalizerService, OpenExternalFileResult, StorageError } from './services/fileExternalizerService';
 import { RegisterFileModal } from './ui/registerFileModal';
 import { FileExternalizerSettingTab } from './ui/settingsTab';
 
@@ -96,9 +96,11 @@ export default class FileExternalizerPlugin extends Plugin {
       new Notice(openResultMessage(result, getVaultPath(this.app)), important ? 10000 : undefined);
     } catch (error) {
       progress.hide();
-      const message = error instanceof Error && error.message.startsWith('Set Remote root') ? error.message : 'See developer console.';
-      new Notice(`${commandName} failed. ${message}`, 10000);
-      console.error(`${commandName} failed:`, error);
+      // A storage failure is reported by its kind only: the provider's own error names the tool's path and the
+      // storage path, which shouldn't end up in a console log someone shares for support.
+      const shown = error instanceof StorageError || (error instanceof Error && error.message.startsWith('Set Remote root'));
+      new Notice(`${commandName} failed. ${shown ? (error as Error).message : 'See developer console.'}`, 10000);
+      console.error(`${commandName} failed:`, error instanceof StorageError ? error.message : error);
     }
   }
 
@@ -109,15 +111,20 @@ export default class FileExternalizerPlugin extends Plugin {
     try {
       const result = await this.service.validateExternalFileNotes();
       progress.hide();
+      const storageErrors = result.errors - result.needsRemoteRoot;
       const rootHint = result.needsRemoteRoot
-        ? `\n${result.needsRemoteRoot} notes with relative paths were skipped: set Remote root in Settings → File Externalizer.` : '';
-      new Notice(`External-file validation complete: ${result.found} found, ${result.missing} missing, ${result.changed} notes updated${result.errors ? `, ${result.errors} errors skipped` : ''}.${rootHint}`);
+        ? `\n${plural(result.needsRemoteRoot, 'note')} with relative paths skipped: set Remote root in Settings → File Externalizer.` : '';
+      new Notice(`External-file validation complete: ${result.found} found, ${result.missing} missing, ${plural(result.changed, 'note')} updated${storageErrors ? `, ${plural(storageErrors, 'note')} skipped because storage failed` : ''}.${rootHint}`);
     } catch (error) {
       progress.hide();
       new Notice('Validate External File Notes failed. See developer console.');
       console.error('Validate External File Notes failed:', error);
     }
   }
+}
+
+function plural(count: number, word: string): string {
+  return `${count} ${word}${count === 1 ? '' : 's'}`;
 }
 
 function openResultMessage(result: OpenExternalFileResult, vaultPath: string): string {

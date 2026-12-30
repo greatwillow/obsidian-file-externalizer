@@ -178,7 +178,7 @@ test('openExternalFile leaves no partial cache file when the download fails', as
   try {
     const remotePath = `${root}/Projects/Legal/gone.pdf`;
     const note = vault.addNote('Gone.md', externalNote(remotePath));
-    await assert.rejects(service.openExternalFile(note, false), /not found/);
+    await assert.rejects(service.openExternalFile(note, false), /not in storage/);
     assert.equal(fs.existsSync(path.join(vault.basePath, 'Cache/Projects/Legal/gone.pdf')), false);
   } finally {
     vault.cleanup();

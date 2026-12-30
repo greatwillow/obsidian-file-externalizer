@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { App, TFile } from 'obsidian';
 import { parseFrontmatter } from '../../src/domain/frontmatter';
-import type { LoginResult, SetupStatus, StorageProvider, StoredFile, UploadFileInput } from '../../src/providers/storageProvider';
+import type { LoginResult, SetupStatus, StorageErrorKind, StorageProvider, StoredFile, UploadFileInput } from '../../src/providers/storageProvider';
 
 export interface FakeFile {
   basename: string;
@@ -90,6 +90,13 @@ export class FakeProvider implements StorageProvider {
   duringDownload: ((remotePath: string) => void) | null = null;
   checkSetup?: (remoteRoot: string) => Promise<SetupStatus>;
   login?: (onUrl?: (url: string) => void) => Promise<LoginResult>;
+
+  /** The fake's own errors: "not found" for a missing path, "Not logged in" for signed out. */
+  classifyError(error: unknown): StorageErrorKind {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/not logged in/i.test(message)) return 'signed-out';
+    return /not found/i.test(message) ? 'missing' : 'unavailable';
+  }
 
   addRemoteFile(remotePath: string, content: string, modifiedTime = '2026-09-30T12:00:00.000Z'): void {
     this.files.set(remotePath, { content, modifiedTime });

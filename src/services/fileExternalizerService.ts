@@ -25,8 +25,8 @@ import {
   toNoteRemotePath,
 } from '../domain/paths';
 import { getVaultPath, uniqueMarkdownPath, vaultRelativePath } from '../platform/obsidianVault';
-import { isAuthError, isMissingRemotePathError, ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
-import { LoginResult, SetupStatus, StorageProvider } from '../providers/storageProvider';
+import { ProtonDriveCliProvider } from '../providers/protonDriveCliProvider';
+import { LoginResult, SetupStatus, StorageErrorKind, StorageProvider } from '../providers/storageProvider';
 import { CacheService } from './cacheService';
 
 export interface RegisterFileInput {
@@ -65,6 +65,23 @@ export interface OpenExternalFileResult {
   /** True when, in either case above, storage said the file is no longer there. */
   remoteMissing: boolean;
   remotePath: string;
+}
+
+const STORAGE_ERROR_TEXT: Record<StorageErrorKind, string> = {
+  missing: 'not in storage',
+  'signed-out': 'signed out of storage',
+  unavailable: 'storage unreachable',
+};
+
+/**
+ * A storage failure described only by its kind. Provider errors carry the tool's path, its arguments and the
+ * storage path, so they are not passed on to notices or the console.
+ */
+export class StorageError extends Error {
+  constructor(readonly kind: StorageErrorKind) {
+    super(`Storage failed: ${STORAGE_ERROR_TEXT[kind]}.`);
+    this.name = 'StorageError';
+  }
 }
 
 const REMOTE_ROOT_NEEDED = 'Set Remote root in Settings → File Externalizer first: this note stores its path relative to it.';
@@ -115,7 +132,8 @@ export class FileExternalizerService {
     const documentType = normalizeDocumentType(input.documentType, this.settings.documentTypes);
     const remoteFolder = input.destinationFolder;
     const remotePath = joinRemotePath(remoteFolder, uploadFilename);
-    // Checked before uploading, so a cache path that can't be written never leaves a file in storage without a note.
+    // Refuses a destination whose cache path would leave the cache folder before anything is uploaded. Later cache
+    // writes can still fail after the upload; the file is then in storage without a note.
     const cache = this.cache(vaultPath);
     cache.assertInsideCache(cache.cachePathForRemote(remotePath));
 
@@ -125,7 +143,7 @@ export class FileExternalizerService {
       remoteName: uploadFilename,
     });
 
-    cache.seedFromLocalFile(localFile, remotePath, uploaded.modifiedTime);
+    await cache.seedFromLocalFile(localFile, remotePath, uploaded.modifiedTime);
 
     const noteFolder = externalFileNoteFolder(this.settings.externalNotesFolder, documentType, this.settings.documentTypes);
     await this.app.vault.createFolder(noteFolder).catch(() => undefined);
@@ -199,10 +217,10 @@ export class FileExternalizerService {
     const cached = fs.existsSync(cachePath);
     const useCache = (why: 'check' | 'download', error: unknown): OpenExternalFileResult => {
       // Offline, signed out, or the file is gone from storage: the cached copy is still useful.
-      result.remoteMissing = isMissingRemotePathError(error);
+      const kind = this.errorKind(error);
+      result.remoteMissing = kind === 'missing';
       // A fixed description only: provider errors carry the tool's path and the storage path.
-      const kind = result.remoteMissing ? 'not in storage' : isAuthError(error) ? 'signed out' : 'storage unreachable';
-      console.warn(`File Externalizer could not ${why === 'check' ? 'check for a newer version' : 'download the newer version'} (${kind}); opened the cached copy.`);
+      console.warn(`File Externalizer could not ${why === 'check' ? 'check for a newer version' : 'download the newer version'} (${STORAGE_ERROR_TEXT[kind]}); opened the cached copy.`);
       result.cacheHit = true;
       result.remoteCheckFailed = why === 'check';
       result.refreshFailed = why === 'download';
@@ -216,7 +234,7 @@ export class FileExternalizerService {
     try {
       remoteTime = (await this.provider.stat(remotePath)).modifiedTime;
     } catch (error) {
-      if (!cached || options.forceRefresh) throw error;
+      if (!cached || options.forceRefresh) throw new StorageError(this.errorKind(error));
       return useCache('check', error);
     }
 
@@ -230,23 +248,19 @@ export class FileExternalizerService {
     }
 
     // Download beside the cache first; the cached file stays as it is until the new one is ready.
-    fs.mkdirSync(cache.cacheRoot(), { recursive: true });
-    const tempDir = fs.mkdtempSync(path.join(cache.cacheRoot(), '.download-'));
+    const tempDir = cache.makeTempDir();
     try {
       let downloaded: string;
       try {
         downloaded = (await this.provider.downloadFile(remotePath, tempDir)).path;
       } catch (error) {
-        if (!cached || options.forceRefresh) throw error;
+        if (!cached || options.forceRefresh) throw new StorageError(this.errorKind(error));
         return useCache('download', error);
       }
       // Checked now, right before replacing, so an edit saved during the download is kept too.
-      if (fs.existsSync(cachePath)) {
-        if (cache.editedSinceRecorded(remotePath, cachePath)) result.keptLocalCopy = cache.keepEditedCopy(cachePath);
-        result.refreshed = true;
-      }
-      cache.install(downloaded, cachePath);
-      cache.recordEntry(remotePath, cachePath, remoteTime);
+      result.refreshed = fs.existsSync(cachePath);
+      result.keptLocalCopy = await cache.replace(remotePath, cachePath, downloaded, tempDir);
+      await cache.recordEntry(remotePath, cachePath, remoteTime);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -260,14 +274,14 @@ export class FileExternalizerService {
     await this.provider.renameFolder(oldPath, newName);
     const newPath = joinRemotePath(parentRemotePath(oldPath, this.settings.remoteRoot), newName);
     const changed = await this.updateVaultPathReferences(oldPath, newPath);
-    this.cache(getVaultPath(this.app)).remapFolder(oldPath, newPath);
+    await this.cache(getVaultPath(this.app)).remapFolder(oldPath, newPath);
     return changed;
   }
 
   async trashFolder(folderPath: string): Promise<number> {
     if (!this.settings.remoteRoot) throw new Error('File Externalizer remote root is not configured.');
     await this.provider.trashFolder(folderPath);
-    this.cache(getVaultPath(this.app)).removeFolder(folderPath);
+    await this.cache(getVaultPath(this.app)).removeFolder(folderPath);
     return this.markDeletedFolderNotes(folderPath);
   }
 
@@ -334,9 +348,10 @@ export class FileExternalizerService {
         await this.provider.stat(remotePath);
         found += 1;
       } catch (error) {
-        if (!isMissingRemotePathError(error)) {
+        const kind = this.errorKind(error);
+        if (kind !== 'missing') {
           errors += 1;
-          console.warn(`Could not validate ${file.path}:`, error);
+          console.warn(`Could not validate ${file.path} (${STORAGE_ERROR_TEXT[kind]}).`);
           continue;
         }
         missing += 1;
@@ -363,16 +378,22 @@ export class FileExternalizerService {
     }
   }
 
+  private errorKind(error: unknown): StorageErrorKind {
+    return this.provider.classifyError?.(error) ?? 'unavailable';
+  }
+
   private cache(vaultPath: string): CacheService {
     return new CacheService(vaultPath, this.settings.cacheFolder, this.settings.remoteRoot);
   }
 }
 
 /**
- * Compares two modified times as instants, at the precision storage reports them. A time storage didn't report,
- * or that can't be read, never counts as the same: the file is downloaded again rather than trusted.
+ * Compares two modified times, as the same text or as the same instant. A time storage didn't report never counts
+ * as the same: the file is downloaded again rather than trusted.
  */
 function sameTime(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
   const left = Date.parse(a);
   const right = Date.parse(b);
   return !Number.isNaN(left) && !Number.isNaN(right) && left === right;

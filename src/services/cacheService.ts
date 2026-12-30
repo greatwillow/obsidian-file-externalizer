@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { safeRelativeRemotePath } from '../domain/paths';
@@ -12,7 +12,7 @@ const INDEX_FILE = '.cache-index.json';
  * disks ignore it). A storage folder with such a name gets " (storage)" added; adding it to names that already
  * end in " (storage)" too keeps two different storage folders from ever sharing one cache folder.
  */
-const RESERVED_TOP_NAME = new RegExp(`^(${KEPT_EDITS_FOLDER}|\\.cache-index\\.json|\\.download-.*)( \\(storage\\))*$`, 'i');
+const RESERVED_TOP_NAME = new RegExp(`^(${KEPT_EDITS_FOLDER}|\\.cache-index\\.json.*|\\.download-.*)( \\(storage\\))*$`, 'i');
 
 interface CacheEntry {
   cachedAt: string;
@@ -40,17 +40,26 @@ export class CacheService {
     return path.join(this.cacheRoot(), ...parts);
   }
 
-  seedFromLocalFile(localPath: string, remotePath: string, remoteTime: string): void {
+  async seedFromLocalFile(localPath: string, remotePath: string, remoteTime: string): Promise<void> {
     const cachePath = this.cachePathForRemote(remotePath);
     this.assertInsideCache(cachePath);
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.copyFileSync(localPath, cachePath);
-    this.recordEntry(remotePath, cachePath, remoteTime);
+    const tempDir = this.makeTempDir();
+    try {
+      const copy = path.join(tempDir, path.basename(cachePath));
+      fs.copyFileSync(localPath, copy);
+      // Registering a file over one already cached at that path keeps the old copy if it was edited.
+      await this.replace(remotePath, cachePath, copy, tempDir);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    await this.recordEntry(remotePath, cachePath, remoteTime);
   }
 
   /** Records a file the plugin just wrote into the cache, with the baseline that later edit checks compare against. */
-  recordEntry(remotePath: string, cachePath: string, remoteTime: string): void {
+  async recordEntry(remotePath: string, cachePath: string, remoteTime: string): Promise<void> {
     const stat = fs.statSync(cachePath);
+    const sha256 = await fileSha256(cachePath);
     const index = this.readIndex();
     index[remotePath] = {
       cachePath: path.relative(this.vaultPath, cachePath),
@@ -58,7 +67,7 @@ export class CacheService {
       cachedAt: new Date().toISOString(),
       size: stat.size,
       mtimeMs: stat.mtimeMs,
-      sha256: fileSha256(cachePath),
+      sha256,
     };
     this.writeIndex(index);
   }
@@ -68,20 +77,43 @@ export class CacheService {
    * from what the plugin recorded. With no baseline (no record, or a record from before 0.4.0), the answer is yes:
    * keeping a copy too many is better than losing someone's work.
    */
-  editedSinceRecorded(remotePath: string, cachePath: string): boolean {
-    const entry = this.readIndex()[remotePath];
-    if (!entry || entry.size === undefined || entry.mtimeMs === undefined || !entry.sha256) return true;
-    const stat = fs.statSync(cachePath);
-    if (stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) return true;
-    return fileSha256(cachePath) !== entry.sha256;
+  async editedSinceRecorded(remotePath: string, filePath: string): Promise<boolean> {
+    return editedSince(this.readIndex()[remotePath], filePath);
   }
 
   /**
-   * Moves a cached file into the kept-edits folder, at the same place under it as in the cache, named
+   * Puts a newly written file (downloaded or copied, inside tempDir) at its cache path. Whatever was at that path is
+   * first moved into tempDir, so the edit check reads exactly the file being replaced, and an editor that saves by
+   * writing a new file can't slip a save past it. The old file goes to the kept-edits folder unless it is provably
+   * what the plugin wrote; a file that appears at the path meanwhile is kept too. Returns the kept copy's path, if any.
+   */
+  async replace(remotePath: string, cachePath: string, newFile: string, tempDir: string): Promise<string | null> {
+    this.assertInsideCache(cachePath);
+    let kept: string | null = null;
+    if (fs.existsSync(cachePath)) {
+      const previous = path.join(tempDir, `previous-${randomUUID()}`);
+      fs.renameSync(cachePath, previous);
+      if (await this.editedSinceRecorded(remotePath, previous)) kept = this.keepEditedCopy(previous, cachePath);
+    }
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    // Never replaces: if something appeared at the path after the move above, it is kept, then the install retried.
+    for (;;) {
+      try {
+        installWithoutReplacing(newFile, cachePath);
+        return kept;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        kept = this.keepEditedCopy(cachePath, cachePath);
+      }
+    }
+  }
+
+  /**
+   * Moves a file into the kept-edits folder, at the place under it that cachePath has in the cache, named
    * "<name> (local copy YYYY-MM-DD HHmm).<ext>" in local time. Returns its new path.
    */
-  keepEditedCopy(cachePath: string): string {
-    this.assertInsideCache(cachePath);
+  keepEditedCopy(filePath: string, cachePath: string = filePath): string {
+    this.assertInsideCache(filePath);
     const relative = path.relative(this.cacheRoot(), cachePath);
     const ext = path.extname(relative);
     const base = path.join(this.keptEditsRoot(), relative.slice(0, relative.length - ext.length));
@@ -90,15 +122,14 @@ export class CacheService {
     for (let n = 2; fs.existsSync(target); n += 1) target = `${base} (local copy ${stamp} ${n})${ext}`;
     this.assertInsideCache(target);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.renameSync(cachePath, target);
+    fs.renameSync(filePath, target);
     return target;
   }
 
-  /** Puts a downloaded file in place at its cache path, replacing what is there. */
-  install(downloadedPath: string, cachePath: string): void {
-    this.assertInsideCache(cachePath);
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.renameSync(downloadedPath, cachePath);
+  /** A new folder for downloads and copies, beside the cached files so moving out of it never crosses disks. */
+  makeTempDir(): string {
+    fs.mkdirSync(this.cacheRoot(), { recursive: true });
+    return fs.mkdtempSync(path.join(this.cacheRoot(), '.download-'));
   }
 
   /**
@@ -128,51 +159,57 @@ export class CacheService {
     return fs.existsSync(this.cachePathForRemote(remotePath));
   }
 
-  remapFolder(oldPath: string, newPath: string): void {
-    const oldCachePath = this.cachePathForRemote(oldPath);
-    const newCachePath = this.cachePathForRemote(newPath);
-    this.assertClearOfKeptEdits(oldCachePath);
-    this.assertClearOfKeptEdits(newCachePath);
-    mergeMovePath(oldCachePath, newCachePath);
-    removeEmptyParents(path.dirname(oldCachePath), this.cacheRoot());
-
+  /**
+   * Moves the cached files of a renamed storage folder. Only files the index records under that folder are moved,
+   * from where the index says they are, so files cached by an older version under another layout, kept edits and
+   * anything else in the cache stay where they are. A file already at a destination is replaced only when it is
+   * provably an unedited copy the plugin wrote; otherwise it is kept.
+   */
+  async remapFolder(oldPath: string, newPath: string): Promise<void> {
     const index = this.readIndex();
-    const next: CacheIndex = {};
-    for (const [key, value] of Object.entries(index)) {
-      if (key === oldPath || key.startsWith(`${oldPath}/`)) {
-        const newKey = key.replace(oldPath, newPath);
-        next[newKey] = {
-          ...value,
-          cachePath: path.relative(this.vaultPath, this.cachePathForRemote(newKey)),
-        };
-      } else {
-        next[key] = value;
-      }
+    const moves: Array<{ entry: CacheEntry; from: string; key: string; to: string }> = [];
+    for (const [key, entry] of Object.entries(index)) {
+      if (key !== oldPath && !key.startsWith(`${oldPath}/`)) continue;
+      const newKey = newPath + key.slice(oldPath.length);
+      moves.push({ entry, from: path.join(this.vaultPath, entry.cachePath), key: newKey, to: this.cachePathForRemote(newKey) });
+      delete index[key];
     }
-    this.writeIndex(next);
+    for (const move of moves) {
+      this.assertInsideCache(move.from);
+      this.assertInsideCache(move.to);
+      if (!fs.existsSync(move.from)) continue;
+      if (fs.existsSync(move.to)) {
+        if (await editedSince(index[move.key], move.to)) this.keepEditedCopy(move.to);
+        else fs.rmSync(move.to, { force: true });
+      }
+      fs.mkdirSync(path.dirname(move.to), { recursive: true });
+      fs.renameSync(move.from, move.to);
+      // A rename keeps the size, modified time and contents, so the recorded baseline still holds.
+      index[move.key] = { ...move.entry, cachePath: path.relative(this.vaultPath, move.to) };
+      removeEmptyParents(path.dirname(move.from), this.cacheRoot());
+    }
+    this.writeIndex(index);
   }
 
-  removeFolder(folderPath: string): void {
-    const target = this.cachePathForRemote(folderPath);
-    if (path.resolve(target) === path.resolve(this.cacheRoot())) {
-      // The whole cache: clear it, but keep the kept edits and the index (pruned below).
-      for (const name of fs.existsSync(target) ? fs.readdirSync(target) : []) {
-        if (name.toLowerCase() !== KEPT_EDITS_FOLDER.toLowerCase() && name !== INDEX_FILE) {
-          fs.rmSync(path.join(target, name), { recursive: true, force: true });
-        }
-      }
-    } else {
-      this.assertClearOfKeptEdits(target);
-      fs.rmSync(target, { recursive: true, force: true });
-    }
-    removeEmptyParents(path.dirname(target), this.cacheRoot());
-
+  /**
+   * Clears the cached files of a trashed storage folder. Only files the index records under that folder are
+   * touched: each is deleted when it is provably an unedited copy, and moved to the kept-edits folder otherwise
+   * (including files cached before 0.4.0, which have no record to prove it). Nothing else in the cache is deleted.
+   */
+  async removeFolder(folderPath: string): Promise<void> {
     const index = this.readIndex();
-    const next: CacheIndex = {};
-    for (const [key, value] of Object.entries(index)) {
-      if (key !== folderPath && !key.startsWith(`${folderPath}/`)) next[key] = value;
+    for (const [key, entry] of Object.entries(index)) {
+      if (key !== folderPath && !key.startsWith(`${folderPath}/`)) continue;
+      const file = path.join(this.vaultPath, entry.cachePath);
+      this.assertInsideCache(file);
+      if (fs.existsSync(file)) {
+        if (await editedSince(entry, file)) this.keepEditedCopy(file);
+        else fs.rmSync(file, { force: true });
+        removeEmptyParents(path.dirname(file), this.cacheRoot());
+      }
+      delete index[key];
     }
-    this.writeIndex(next);
+    this.writeIndex(index);
   }
 
   cacheRoot(): string {
@@ -181,18 +218,6 @@ export class CacheService {
 
   indexPath(): string {
     return path.join(this.cacheRoot(), INDEX_FILE);
-  }
-
-  /**
-   * Refuses to move or delete a cache path that is, holds, or sits inside the kept-edits folder once letter case
-   * and links are resolved: a last guard so that no storage folder's cleanup can reach someone's kept edits.
-   */
-  private assertClearOfKeptEdits(target: string): void {
-    const kept = realOrResolved(this.keptEditsRoot()).toLowerCase();
-    const real = realOrResolved(target).toLowerCase();
-    if (real === kept || real.startsWith(`${kept}${path.sep}`) || kept.startsWith(`${real}${path.sep}`)) {
-      throw new Error(`Refusing to change the cache's ${KEPT_EDITS_FOLDER} folder: ${path.relative(this.vaultPath, target)}`);
-    }
   }
 
   readIndex(): CacheIndex {
@@ -205,65 +230,69 @@ export class CacheService {
     }
   }
 
-  /** Writes the index through a temporary file and a rename, refusing an index that is a link to elsewhere. */
+  /**
+   * Writes the index through a new temporary file and a rename, refusing an index that is a link to elsewhere.
+   * The temporary file has an unguessable name and is created only if nothing is there, so it is never written
+   * through a link either.
+   */
   writeIndex(index: CacheIndex): void {
     const indexPath = this.indexPath();
     this.assertInsideCache(indexPath);
     if (fs.existsSync(indexPath) && fs.lstatSync(indexPath).isSymbolicLink()) {
       throw new Error(`Refusing to write the cache index through a link: ${path.relative(this.vaultPath, indexPath)}`);
     }
-    const temp = `${indexPath}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(index, null, 2));
+    const temp = `${indexPath}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx');
+    try {
+      fs.writeFileSync(fd, JSON.stringify(index, null, 2));
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(temp, indexPath);
   }
 }
 
-/** The file's real path with its on-disk letter case, or, for a path that doesn't exist yet, the path resolved. */
-function realOrResolved(filePath: string): string {
-  try {
-    return fs.realpathSync.native(filePath);
-  } catch {
-    return path.resolve(filePath);
-  }
+/**
+ * True when the file may hold edits the plugin didn't write: its size, modified time or contents differ from the
+ * recorded baseline. With no baseline (no record, or a record from before 0.4.0), the answer is yes: keeping a copy
+ * too many is better than losing someone's work.
+ */
+async function editedSince(entry: CacheEntry | undefined, filePath: string): Promise<boolean> {
+  if (!entry || entry.size === undefined || entry.mtimeMs === undefined || !entry.sha256) return true;
+  const stat = fs.statSync(filePath);
+  if (stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) return true;
+  return (await fileSha256(filePath)) !== entry.sha256;
 }
 
-function fileSha256(filePath: string): string {
-  const hash = createHash('sha256');
-  const fd = fs.openSync(filePath, 'r');
+/** Reads the file in a stream, so hashing a large file doesn't freeze Obsidian. */
+function fileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    fs.createReadStream(filePath)
+      .on('error', reject)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Puts a file at a path that must be free, failing with EEXIST otherwise: a hard link where the disk supports
+ * them, else an exclusive copy. Never replaces what is at the path.
+ */
+function installWithoutReplacing(source: string, destination: string): void {
   try {
-    const buffer = Buffer.alloc(1024 * 1024);
-    let read: number;
-    while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, read));
-  } finally {
-    fs.closeSync(fd);
+    fs.linkSync(source, destination);
+    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') throw error;
   }
-  return hash.digest('hex');
+  fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
 }
 
 function localStamp(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}${pad(date.getMinutes())}`;
-}
-
-function mergeMovePath(fromPath: string, toPath: string): void {
-  if (!fs.existsSync(fromPath)) return;
-  if (!fs.existsSync(toPath)) {
-    fs.mkdirSync(path.dirname(toPath), { recursive: true });
-    fs.renameSync(fromPath, toPath);
-    return;
-  }
-  const stat = fs.statSync(fromPath);
-  if (stat.isDirectory()) {
-    fs.mkdirSync(toPath, { recursive: true });
-    for (const name of fs.readdirSync(fromPath)) {
-      mergeMovePath(path.join(fromPath, name), path.join(toPath, name));
-    }
-    fs.rmSync(fromPath, { recursive: true, force: true });
-  } else {
-    fs.mkdirSync(path.dirname(toPath), { recursive: true });
-    fs.rmSync(toPath, { force: true });
-    fs.renameSync(fromPath, toPath);
-  }
 }
 
 function removeEmptyParents(startPath: string, stopPath: string): void {
