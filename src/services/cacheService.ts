@@ -16,6 +16,7 @@ const INDEX_FILE = '.cache-index.json';
 const OWNER_FILE = '.file-externalizer-cache';
 /** Only the person's own account can open the cache folder; other accounts on the computer can't read its files. */
 const PRIVATE_FOLDER = 0o700;
+const SYSTEM_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini', '.localized']);
 
 /**
  * Names the plugin uses at the top of the cache folder, matched without regard to letter case (macOS and Windows
@@ -80,7 +81,7 @@ export class CacheService {
       await this.replace(remotePath, cachePath, copy, tempDir);
       await this.recordEntry(remotePath, cachePath, remoteTime, sha256);
     } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      this.removeTempDir(tempDir);
     }
   }
 
@@ -193,7 +194,7 @@ export class CacheService {
         throw error;
       }
     } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      this.removeTempDir(tempDir);
     }
   }
 
@@ -213,6 +214,7 @@ export class CacheService {
     ];
     for (const target of candidates) {
       try {
+        this.assertInsideCache(target);
         fs.mkdirSync(path.dirname(target), { recursive: true, mode: PRIVATE_FOLDER });
         moveWithoutReplacing(movedAside, target);
         return;
@@ -220,6 +222,22 @@ export class CacheService {
         // Try the next place.
       }
     }
+  }
+
+  /**
+   * Deletes a temporary folder, unless a moved-aside file is still in it: that can only happen when every attempt
+   * to keep or put back an edited copy failed, and then the folder stays as the last copy of those edits.
+   */
+  removeTempDir(tempDir: string): void {
+    const stranded = fs.existsSync(tempDir) && fs.readdirSync(tempDir).some((name) => name.startsWith('previous-'));
+    if (!stranded) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      return;
+    }
+    for (const name of fs.readdirSync(tempDir)) {
+      if (!name.startsWith('previous-')) fs.rmSync(path.join(tempDir, name), { recursive: true, force: true });
+    }
+    console.warn('File Externalizer kept an edited copy it could not save elsewhere in a .download- folder in its cache folder.');
   }
 
   /** A new folder for downloads and copies, beside the cached files so moving out of it never crosses disks. */
@@ -257,10 +275,14 @@ export class CacheService {
     fs.mkdirSync(this.root, { recursive: true, mode: PRIVATE_FOLDER });
     const marker = path.join(this.root, OWNER_FILE);
     if (!fs.existsSync(marker)) {
-      if (fs.readdirSync(this.root).length > 0) {
+      // Files the system adds on its own don't make a folder someone else's.
+      const others = fs.readdirSync(this.root).filter((name) => !SYSTEM_FILES.has(name.toLowerCase()));
+      if (others.length > 0) {
         throw new CacheLocationError('The cache location already holds other files. Choose an empty folder, or leave it empty for the default.');
       }
       fs.writeFileSync(marker, 'File Externalizer keeps downloaded files here. Safe to delete; they download again when opened.\n', { flag: 'wx', mode: 0o600 });
+      // A folder that already existed keeps its own permissions; make it private like one the plugin creates.
+      if (process.platform !== 'win32') fs.chmodSync(this.root, PRIVATE_FOLDER);
     }
     this.claimed = true;
   }
@@ -300,17 +322,19 @@ export class CacheService {
         }
         fs.mkdirSync(path.dirname(to), { recursive: true });
         // Never replaces: a file that appears at the destination meanwhile is kept, then the move retried.
-        for (;;) {
-          try {
-            moveWithoutReplacing(source, to);
-            break;
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-              if (source !== from) this.rescue(source, from);
-              throw error;
+        try {
+          for (;;) {
+            try {
+              moveWithoutReplacing(source, to);
+              break;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+              this.keepEditedCopy(to);
             }
-            this.keepEditedCopy(to);
           }
+        } catch (error) {
+          if (source !== from) this.rescue(source, from);
+          throw error;
         }
         moved = true;
         removeEmptyParents(path.dirname(from), this.root);
@@ -319,6 +343,7 @@ export class CacheService {
         delete index[key];
         // A rename keeps the size, modified time and contents, so the recorded baseline still holds.
         if (moved) index[newKey] = { ...entry, cachePath: this.relative(to) };
+        else if (index[newKey] && !fs.existsSync(path.join(this.root, index[newKey].cachePath))) delete index[newKey];
       });
     }
   }
@@ -355,17 +380,22 @@ export class CacheService {
     if (!fs.lstatSync(oldRoot).isDirectory()) return result;
 
     const oldIndexPath = path.join(oldRoot, INDEX_FILE);
-    let oldIndex: CacheIndex = {};
+    let oldIndex: CacheIndex | null = null;
     try {
-      if (fs.lstatSync(oldIndexPath).isFile()) oldIndex = JSON.parse(fs.readFileSync(oldIndexPath, 'utf8')) as CacheIndex;
+      if (fs.lstatSync(oldIndexPath).isFile()) {
+        const parsed: unknown = JSON.parse(fs.readFileSync(oldIndexPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) oldIndex = parsed as CacheIndex;
+      }
     } catch {
-      oldIndex = {};
+      oldIndex = null;
     }
+    // Without a readable index of the plugin's, nothing marks this folder as the plugin's: leave it alone.
+    if (!oldIndex) return result;
 
     const files: Array<{ key: string | null; entry: CacheEntry | null; relative: string }> = [];
     for (const [key, entry] of Object.entries(oldIndex)) {
       const relative = path.relative(vaultRelativeFolder, String(entry?.cachePath ?? ''));
-      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
       files.push({ key, entry, relative });
     }
     const oldKept = path.join(oldRoot, KEPT_EDITS_FOLDER);
@@ -377,14 +407,18 @@ export class CacheService {
         else if (stat.isFile()) files.push({ key: null, entry: null, relative: path.relative(oldRoot, child) });
       }
     };
-    if (fs.existsSync(oldKept) && fs.lstatSync(oldKept).isDirectory()) walkKept(oldKept);
+    const keptIsFolder = fs.existsSync(oldKept) && fs.lstatSync(oldKept).isDirectory();
+    const indexed = new Set(files.map((file) => file.relative));
+    if (keptIsFolder) walkKept(oldKept);
+    // A file the index records under a storage folder named "Kept edits" is a cached file, not a kept edit.
+    for (let i = files.length - 1; i >= 0; i -= 1) if (!files[i].key && indexed.has(files[i].relative)) files.splice(i, 1);
 
     const adopted: CacheIndex = {};
     try {
       for (const file of files) {
         const from = path.join(oldRoot, file.relative);
         if (!onlyRealFolders(oldRoot, from) || !fs.existsSync(from) || !fs.lstatSync(from).isFile()) continue;
-        const isKept = file.relative.split(path.sep)[0] === KEPT_EDITS_FOLDER;
+        const isKept = !file.key;
         const to = isKept ? path.join(this.root, file.relative) : this.cachePathForRemote(file.key as string);
         this.assertInsideCache(to);
         fs.mkdirSync(path.dirname(to), { recursive: true, mode: PRIVATE_FOLDER });
@@ -407,13 +441,13 @@ export class CacheService {
       });
     }
 
-    if (fs.existsSync(oldKept)) removeEmptyFolders(oldKept);
-    const rest = fs.readdirSync(oldRoot).filter((name) => name !== INDEX_FILE);
+    if (keptIsFolder && fs.existsSync(oldKept)) removeEmptyFolders(oldKept);
+    // Every file the old index records has been dealt with, so the index goes even if other things stay: the move
+    // then never runs again for this folder.
+    fs.rmSync(oldIndexPath, { force: true });
+    const rest = fs.readdirSync(oldRoot);
     result.leftBehind = rest.length;
-    if (rest.length === 0) {
-      fs.rmSync(oldIndexPath, { force: true });
-      fs.rmdirSync(oldRoot);
-    }
+    if (rest.length === 0) fs.rmdirSync(oldRoot);
     return result;
   }
 
@@ -533,11 +567,15 @@ function moveWithoutReplacing(from: string, to: string): void {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'EEXIST' || code === 'ENOENT' || code === 'EXDEV') throw error;
-    if (fs.existsSync(to)) throw Object.assign(new Error('Destination exists.'), { code: 'EEXIST' });
-    fs.renameSync(from, to);
-    return;
+    // No hard links on this disk (FAT, exFAT...): an exclusive copy, which fails rather than replace a file.
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
   }
-  fs.unlinkSync(from);
+  try {
+    fs.unlinkSync(from);
+  } catch (error) {
+    fs.rmSync(to, { force: true });
+    throw error;
+  }
 }
 
 /**
@@ -549,12 +587,17 @@ function moveFile(from: string, to: string): void {
     moveWithoutReplacing(from, to);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-    const staged = `${from}.moving-${randomUUID().slice(0, 8)}`;
+    // A short name, so a file whose name is near the length limit can still be staged.
+    const staged = path.join(path.dirname(from), `.fe-moving-${randomUUID().slice(0, 8)}`);
     fs.renameSync(from, staged);
     try {
       fs.copyFileSync(staged, to, fs.constants.COPYFILE_EXCL);
     } catch (copyError) {
-      if (!fs.existsSync(from)) fs.renameSync(staged, from);
+      try {
+        moveWithoutReplacing(staged, from);
+      } catch {
+        // A newer file is at the old name: the staged copy stays beside it under its short name.
+      }
       throw copyError;
     }
     fs.rmSync(staged, { force: true });

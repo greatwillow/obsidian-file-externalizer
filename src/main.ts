@@ -72,10 +72,10 @@ export default class FileExternalizerPlugin extends Plugin {
 
   /** The cache location chosen on this computer, kept in Obsidian's per-computer storage, never in data.json. */
   cacheLocation(): string {
-    const value: unknown = typeof this.app.loadLocalStorage === 'function'
-      ? this.app.loadLocalStorage(CACHE_LOCATION_KEY)
-      : window.localStorage.getItem(this.fallbackStorageKey());
-    return typeof value === 'string' ? value : '';
+    const value: unknown = typeof this.app.loadLocalStorage === 'function' ? this.app.loadLocalStorage(CACHE_LOCATION_KEY) : null;
+    if (typeof value === 'string') return value;
+    // Saved by an Obsidian before 1.8.7, before an upgrade.
+    return window.localStorage.getItem(this.fallbackStorageKey()) ?? '';
   }
 
   setCacheLocation(value: string): void {
@@ -109,7 +109,8 @@ export default class FileExternalizerPlugin extends Plugin {
       lines.push('If git tracked the old cache folder, stop tracking it with git rm -r --cached on that folder, then commit.');
       new Notice(lines.join('\n'), 0);
     } catch (error) {
-      new Notice('File Externalizer could not move its cache out of the vault. See developer console.', 10000);
+      const detail = error instanceof CacheLocationError ? error.message : 'See developer console.';
+      new Notice(`File Externalizer could not move its cache out of the vault. ${detail}`, 10000);
       console.error('Moving the cache out of the vault failed:', safeError(error));
     }
   }
@@ -196,9 +197,10 @@ function plural(count: number, word: string): string {
 function safeError(error: unknown): string {
   const fsError = error as NodeJS.ErrnoException;
   if (fsError?.code && fsError.syscall) return `${fsError.code} during ${fsError.syscall}`;
+  if (fsError?.code) return String(fsError.code);
   // The plugin's own messages name no paths; anything else is reported by its kind only.
   if (error instanceof StorageError || error instanceof CacheLocationError) return error.message;
-  return error instanceof Error ? `${error.name}: ${error.message.split('\n')[0].slice(0, 200)}` : 'Unknown error';
+  return error instanceof Error ? `${error.name} (details hidden: they can include file paths)` : 'Unknown error';
 }
 
 function openResultMessage(result: OpenExternalFileResult): string {

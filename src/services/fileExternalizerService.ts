@@ -301,7 +301,7 @@ export class FileExternalizerService {
       result.keptLocalCopy = await cache.replace(remotePath, cachePath, downloaded, tempDir);
       await cache.recordEntry(remotePath, cachePath, remoteTime, sha256);
     } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      cache.removeTempDir(tempDir);
     }
     if (open) openFile(cachePath);
     return result;

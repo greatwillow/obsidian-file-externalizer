@@ -171,3 +171,63 @@ test('a renamed vault keeps using its cache folder, found by the vault id', () =
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('a folder without a readable plugin index is never moved, and an unrelated index-named file stays', async () => {
+  const { tmp, oldRoot, cache } = tempDirs();
+  try {
+    write(path.join(oldRoot, '.cache-index.json'), 'not the plugin\'s');
+    write(path.join(oldRoot, 'Kept edits', 'linked from a note.pdf'), 'attachment');
+    assert.deepEqual(await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache'), { kept: 0, leftBehind: 0, moved: 0 });
+    assert.equal(fs.readFileSync(path.join(oldRoot, '.cache-index.json'), 'utf8'), 'not the plugin\'s');
+    assert.equal(fs.existsSync(path.join(oldRoot, 'Kept edits', 'linked from a note.pdf')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a cached file from a storage folder named "Kept edits" moves to its cache place, not to kept edits', async () => {
+  const { tmp, oldRoot, cache } = tempDirs();
+  try {
+    write(path.join(oldRoot, 'Kept edits', 'plan.pdf'), 'cached');
+    write(path.join(oldRoot, '.cache-index.json'), JSON.stringify({
+      '/remote/Kept edits/plan.pdf': { cachePath: path.join('File Externalizer Cache', 'Kept edits', 'plan.pdf'), remoteTime: 't', cachedAt: 'x' },
+    }));
+    await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache');
+    const expected = cache.cachePathForRemote('/remote/Kept edits/plan.pdf');
+    assert.equal(fs.readFileSync(expected, 'utf8'), 'cached');
+    assert.equal(cache.readIndex()['/remote/Kept edits/plan.pdf'].cachePath, path.relative(cache.cacheRoot(), expected));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('after a move with leftovers, the old index is gone so the move never runs again', async () => {
+  const { tmp, oldRoot, cache } = tempDirs();
+  try {
+    write(path.join(oldRoot, 'a.pdf'), 'cached');
+    write(path.join(oldRoot, 'note.md'), 'stays');
+    write(path.join(oldRoot, '.cache-index.json'), JSON.stringify({
+      '/remote/a.pdf': { cachePath: path.join('File Externalizer Cache', 'a.pdf'), remoteTime: 't', cachedAt: 'x' },
+    }));
+    assert.deepEqual(await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache'), { kept: 0, leftBehind: 1, moved: 1 });
+    assert.equal(fs.existsSync(path.join(oldRoot, '.cache-index.json')), false);
+    write(path.join(oldRoot, 'a.pdf'), 'a new file the user put there');
+    assert.deepEqual(await cache.adoptVaultCache(oldRoot, 'File Externalizer Cache'), { kept: 0, leftBehind: 0, moved: 0 });
+    assert.equal(fs.existsSync(path.join(oldRoot, 'a.pdf')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('an existing empty folder chosen for the cache is made private, and system files do not count', () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fe-claim-'));
+  try {
+    const chosen = path.join(tmp, 'chosen');
+    fs.mkdirSync(chosen, { mode: 0o755 });
+    fs.writeFileSync(path.join(chosen, '.DS_Store'), '');
+    new CacheService(chosen, '/remote').makeTempDir();
+    if (process.platform !== 'win32') assert.equal(fs.statSync(chosen).mode & 0o077, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
