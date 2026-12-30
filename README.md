@@ -98,7 +98,7 @@ flowchart TD
   kept --> tidy
 ```
 
-Files the plugin didn't put in that folder (notes, attachments, links) stay where they are. Moved files have no edit baseline, so the plugin treats them as possibly edited and never deletes one. If git tracked the old folder, stop tracking it with `git rm -r --cached` on that folder, then commit.
+The move only happens when the old folder holds the plugin's own index. Files the plugin didn't put in that folder (notes, attachments, links) stay where they are. Moved files have no edit baseline, so the plugin treats them as possibly edited and never deletes one. If git tracked the old folder, stop tracking it with `git rm -r --cached` on that folder, then commit.
 
 When you choose a file to register, the plugin guesses its document type from the extension (`.pdf` is Documents, `.png` is Images, `.mp4` is Media, `.zip` is Archives). It only picks a type the vault has configured, otherwise it picks Other, and you can always change it.
 
@@ -125,7 +125,7 @@ Notes travel with the vault; the files themselves live in the shared storage, an
 - **Update everyone before anyone registers files.** Versions before 0.4.0 can't read relative paths, so a note registered with 0.4.0 doesn't open for a teammate still on 0.3.0.
 - **Notes from earlier versions hold full paths** and have no `paths_relative_to_remote_root` line. Their paths are used exactly as written, so they open only on computers that reach storage through the same root as whoever registered them. A folder rename that touches one switches it to relative paths when both its paths are inside the root.
 - **Opening a cached file checks for a newer version.** If storage can't be reached, or the download fails, the cached copy opens unchanged and a notice says why. If the file is gone from storage, the notice says that instead.
-- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in this computer's cache folder (run **Show Kept Edits** to open it), named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. A cached file the plugin can't prove unchanged (for example one cached by a version before 0.4.0) is kept too. Renaming or trashing a storage folder never touches `Kept edits`, and only touches cached files the plugin recorded for that folder. Renaming moves them to the new name. Trashing deletes unedited copies and moves edited ones (or ones cached before 0.4.0, which it can't prove unedited) to `Kept edits`.
+- **Edits to cached files are not uploaded.** When a newer version arrives and the cached copy was edited, the edited copy moves to `Kept edits` in this computer's cache folder (run **Show Kept Edits** to open it; in the rare case that a copy can't be kept there, it goes to `Recovered` beside it), named `<name> (local copy YYYY-MM-DD HHmm).<ext>`, before the new version replaces it. A cached file the plugin can't prove unchanged (for example one cached by a version before 0.4.0) is kept too. Renaming or trashing a storage folder never touches `Kept edits`, and only touches cached files the plugin recorded for that folder. Renaming moves them to the new name. Trashing deletes unedited copies and moves edited ones (or ones cached before 0.4.0, which it can't prove unedited) to `Kept edits`.
 
 ## Commands
 
