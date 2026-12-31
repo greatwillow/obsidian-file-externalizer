@@ -39,7 +39,7 @@ test('isMissingRemotePathError recognizes common missing-file messages only', ()
   assert.equal(isMissingRemotePathError(new Error('authentication failed')), false);
 });
 
-test('CacheService seeds, remaps, and removes cached external files', () => {
+test('CacheService seeds, remaps, and removes cached external files', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'file-externalizer-test-'));
   try {
     const vault = path.join(tmp, 'vault');
@@ -47,20 +47,20 @@ test('CacheService seeds, remaps, and removes cached external files', () => {
     fs.mkdirSync(vault, { recursive: true });
     fs.writeFileSync(source, 'pdf');
 
-    const cache = new CacheService(vault, 'Cache', '/remote/files');
-    cache.seedFromLocalFile(source, '/remote/files/Projects/Legal/T1.pdf', '2026-09-30T00:00:00Z');
+    const cache = new CacheService(path.join(tmp, 'cache'), '/remote/files');
+    await cache.seedFromLocalFile(source, '/remote/files/Projects/Legal/T1.pdf', '2026-09-30T00:00:00Z');
 
     const originalCachePath = cache.cachePathForRemote('/remote/files/Projects/Legal/T1.pdf');
     assert.equal(fs.existsSync(originalCachePath), true);
     assert.equal(cache.readIndex()['/remote/files/Projects/Legal/T1.pdf'].remoteTime, '2026-09-30T00:00:00Z');
 
-    cache.remapFolder('/remote/files/Projects/Legal', '/remote/files/Projects/Legal Ops');
+    await cache.remapFolder('/remote/files/Projects/Legal', '/remote/files/Projects/Legal Ops');
     const movedCachePath = cache.cachePathForRemote('/remote/files/Projects/Legal Ops/T1.pdf');
     assert.equal(fs.existsSync(originalCachePath), false);
     assert.equal(fs.existsSync(movedCachePath), true);
     assert.equal(Boolean(cache.readIndex()['/remote/files/Projects/Legal Ops/T1.pdf']), true);
 
-    cache.removeFolder('/remote/files/Projects/Legal Ops');
+    await cache.removeFolder('/remote/files/Projects/Legal Ops');
     assert.equal(fs.existsSync(movedCachePath), false);
     assert.deepEqual(cache.readIndex(), {});
   } finally {

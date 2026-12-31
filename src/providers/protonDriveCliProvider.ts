@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { joinRemotePath } from '../domain/paths';
-import { LoginResult, SetupCheck, SetupStatus, StorageProvider, StoredFile, UploadFileInput } from './storageProvider';
+import { LoginResult, SetupCheck, SetupStatus, StorageErrorKind, StorageProvider, StoredFile, UploadFileInput } from './storageProvider';
 
 const execFile = promisify(execFileCallback);
 
@@ -39,6 +39,11 @@ export class ProtonDriveCliProvider implements StorageProvider {
   private resolvedCliPath: string | null = null;
 
   constructor(private readonly options: ProtonDriveCliProviderOptions = {}) {}
+
+  classifyError(error: unknown): StorageErrorKind {
+    if (isAuthError(error)) return 'signed-out';
+    return isMissingRemotePathError(error) ? 'missing' : 'unavailable';
+  }
 
   /** Resolves the CLI lazily so the plugin still loads when Proton is not installed yet. */
   cliPath(): string {
@@ -125,7 +130,7 @@ export class ProtonDriveCliProvider implements StorageProvider {
   async downloadFile(remotePath: string, destinationFolder: string): Promise<StoredFile> {
     await this.run(['filesystem', 'download', '-f', 'remove', remotePath, destinationFolder]);
     const downloaded = path.join(destinationFolder, path.basename(remotePath));
-    if (!fs.existsSync(downloaded)) throw new Error('Download completed, but expected file was not found.');
+    if (!fs.existsSync(downloaded)) throw new Error('Download finished, but the downloaded file is not where the CLI said it would be.');
     const stat = fs.statSync(downloaded);
     return {
       modifiedTime: stat.mtime.toISOString(),
@@ -206,16 +211,33 @@ function probeCli(candidate: string): boolean {
   return spawnSync(candidate, ['--help'], { encoding: 'utf8' }).status === 0;
 }
 
-export function isAuthError(error: unknown): boolean {
-  // Look at the CLI's own output first: the wrapped message also echoes the command and its paths.
-  const err = error as { message?: string; stderr?: string; stdout?: string };
-  const output = `${err?.stderr || ''}\n${err?.stdout || ''}`.trim() || err?.message || '';
-  return /not (logged|signed) in|log ?in|sign ?in|unauthori[sz]ed|unauthenticated|authenticat|\b401\b|session (has )?expired/i.test(output);
+/**
+ * The text to classify an error by: the CLI's own output. A failed CLI command's message also echoes the command
+ * and its storage path, so when the CLI printed nothing (it was killed, timed out or couldn't start) there is
+ * nothing trustworthy to read, and the error counts as unclassified. Other errors are read by their message.
+ */
+function diagnosticText(error: unknown): string {
+  const err = error as { fromCli?: boolean; message?: string; stderr?: string; stdout?: string };
+  const output = `${err?.stderr || ''}\n${err?.stdout || ''}`.trim();
+  if (output || err?.fromCli) return output;
+  return err?.message || '';
 }
 
-function errorText(error: unknown): string {
-  const err = error as { message?: string; stderr?: string; stdout?: string };
-  return `${err?.message || ''}\n${err?.stderr || ''}\n${err?.stdout || ''}`.toLowerCase();
+/** Whole sign-in phrases only, so a folder called "Login screens" or "Authentication docs" never matches. */
+const AUTH_PATTERN = new RegExp([
+  'not (logged|signed) in',
+  '(please|to) (log|sign) ?in',
+  '(log|sign) ?in (again|first|required)',
+  'auth login',
+  'unauthori[sz]ed',
+  'unauthenticated',
+  'authentication (required|failed|error)',
+  '\\b401\\b',
+  'session (has )?expired',
+].join('|'), 'i');
+
+export function isAuthError(error: unknown): boolean {
+  return AUTH_PATTERN.test(diagnosticText(error));
 }
 
 function firstLine(error: unknown): string {
@@ -229,11 +251,14 @@ function findUrl(text: string): string | null {
 }
 
 export function isMissingRemotePathError(error: unknown): boolean {
-  const message = errorText(error);
-  return message.includes('not found') ||
-    message.includes('does not exist') ||
-    message.includes('no such file') ||
-    message.includes('404');
+  // A sign-in problem is never a missing file, whatever else the output says.
+  if (isAuthError(error)) return false;
+  // Never the echoed command: a folder named "Case 404" or "Not found yet" must not make an unreachable file look deleted.
+  const output = diagnosticText(error).toLowerCase();
+  return output.includes('not found') ||
+    output.includes('does not exist') ||
+    output.includes('no such file') ||
+    /\b404\b/.test(output);
 }
 
 function protonItemName(item: ProtonItem): string {
@@ -266,6 +291,7 @@ function decorateCliError(cliPath: string, args: string[], error: unknown): Erro
     err.stdout && `stdout: ${err.stdout.trim()}`,
   ].filter(Boolean).join('\n');
   const wrapped = new Error(`${cliPath} ${args.join(' ')} failed${details ? `\n${details}` : ''}`);
+  (wrapped as Error & { fromCli?: boolean }).fromCli = true;
   (wrapped as Error & { stderr?: string; stdout?: string }).stderr = err.stderr;
   (wrapped as Error & { stderr?: string; stdout?: string }).stdout = err.stdout;
   return wrapped;

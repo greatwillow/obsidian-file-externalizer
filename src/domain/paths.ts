@@ -48,18 +48,65 @@ export function replacePathPrefix(text: string, oldPath: string, newPath: string
   return String(text || '').replace(pattern, () => newPath);
 }
 
+/**
+ * The path a note stores: relative to the remote root, so a note reads the same on every computer
+ * even when each person reaches the shared storage through a different root.
+ * A path outside the root is kept whole.
+ */
+export function toNoteRemotePath(fullPath: string, remoteRoot: string): string {
+  const value = String(fullPath || '').trim().replace(/\/+$/g, '');
+  const root = remoteRoot.replace(/\/+$/g, '');
+  if (!root) return value;
+  if (value === root) return '';
+  if (value.startsWith(`${root}/`)) return value.slice(root.length + 1);
+  return value;
+}
+
+/**
+ * The frontmatter field that marks a note's `remote_path` and `storage_folder` as relative to the remote root.
+ * Notes written before 0.4.0 don't have it: their paths are full paths and are used exactly as written.
+ * The marker, not the shape of a path, decides, so no root or folder name can make one look like the other.
+ */
+export const RELATIVE_PATHS_FIELD = 'paths_relative_to_remote_root';
+
+export function notePathsAreRelative(frontmatter: Record<string, string>): boolean {
+  // Any spelling YAML reads as true.
+  return /^true$/i.test(frontmatter[RELATIVE_PATHS_FIELD] ?? '');
+}
+
+/** True when a note's paths are relative but this computer has no remote root to resolve them against. */
+export function needsRemoteRoot(relative: boolean, remoteRoot: string): boolean {
+  return relative && !remoteRoot.replace(/\/+$/g, '');
+}
+
+/**
+ * The full path for a path read from a note. A full path from an older note is used as it is.
+ * A relative path can't be resolved without a remote root: then this returns an empty string,
+ * and callers check needsRemoteRoot first when they need to tell the person.
+ */
+export function resolveNoteRemotePath(storedPath: string, remoteRoot: string, relative: boolean): string {
+  const value = String(storedPath || '').trim().replace(/\/+$/g, '');
+  if (!relative) return value;
+  const root = remoteRoot.replace(/\/+$/g, '');
+  if (!root) return '';
+  if (!value) return root;
+  return joinRemotePath(root, value);
+}
+
 export function relativeRemotePath(remotePath: string, remoteRoot: string): string {
   return normalizeRemoteFolder(remotePath, remoteRoot).slice(remoteRoot.length).replace(/^\//, '');
 }
 
 export function safeRelativeRemotePath(remotePath: string, remoteRoot: string): string {
   const root = remoteRoot.replace(/\/+$/g, '');
-  const rootPattern = root ? new RegExp(`^${escapeRegExp(root)}/?`) : null;
+  // Only the root itself, not a sibling that shares its start (`/my-files/Team Archive` with root `/my-files/Team`).
+  const rootPattern = root ? new RegExp(`^${escapeRegExp(root)}(?=/|$)/?`) : null;
   return String(remotePath || '')
     .replace(rootPattern || /^/, '')
     .replace(/^\/+/, '')
     .split('/')
-    .map((part) => part.replace(/[\\:*?"<>|]/g, '-'))
+    // `.` and `..` would climb out of the cache folder: a path in a note comes from whoever wrote the note.
+    .map((part) => (part === '.' || part === '..' ? '_' : part.replace(/[\\:*?"<>|]/g, '-')))
     .join('/');
 }
 

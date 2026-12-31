@@ -20,7 +20,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     contextTypes: ['Projects', 'Areas', 'General'],
     ...overrides,
   });
-  const service = new FileExternalizerService(vault.app(), settings, provider);
+  const service = new FileExternalizerService(vault.app(), settings, provider, { cacheRoot: path.join(vault.basePath, 'Cache') });
   return { vault, provider, service, settings };
 }
 
@@ -94,7 +94,8 @@ test('registerFile uploads, seeds the cache, and writes a note in the document-t
 
     const fm = parseFrontmatter(vault.text('External Files/Reference/Agreement- Draft.md'));
     assert.equal(fm.type, 'external-file');
-    assert.equal(fm.remote_path, result.remotePath);
+    assert.equal(fm.remote_path, 'Projects/Legal/Reference/Agreement.pdf');
+    assert.equal(fm.storage_folder, 'Projects/Legal/Reference');
     assert.equal(fm.document_type, 'reference');
     assert.equal(fm.context_type, 'Projects');
     assert.equal(fm.context_name, 'Legal');
@@ -177,7 +178,7 @@ test('openExternalFile leaves no partial cache file when the download fails', as
   try {
     const remotePath = `${root}/Projects/Legal/gone.pdf`;
     const note = vault.addNote('Gone.md', externalNote(remotePath));
-    await assert.rejects(service.openExternalFile(note, false), /not found/);
+    await assert.rejects(service.openExternalFile(note, false), /not in storage/);
     assert.equal(fs.existsSync(path.join(vault.basePath, 'Cache/Projects/Legal/gone.pdf')), false);
   } finally {
     vault.cleanup();
@@ -200,7 +201,7 @@ test('renameFolder updates notes and cache but leaves sibling folders alone', as
     assert.equal(changed, 2);
 
     const a = parseFrontmatter(vault.text('A.md'));
-    assert.equal(a.remote_path, `${root}/Projects/Contracts/T1.pdf`);
+    assert.equal(a.remote_path, 'Projects/Contracts/T1.pdf');
     assert.equal(a.context_name, 'Contracts');
     assert.equal(parseFrontmatter(vault.text('B.md')).remote_path, sibling);
     assert.equal(
@@ -248,7 +249,7 @@ test('validateExternalFileNotes only marks clearly missing files, not connection
     console.warn = () => undefined;
     try {
       const result = await service.validateExternalFileNotes();
-      assert.deepEqual(result, { found: 1, missing: 1, changed: 1, errors: 1 });
+      assert.deepEqual(result, { found: 1, missing: 1, changed: 1, errors: 1, needsRemoteRoot: 0 });
     } finally {
       console.warn = originalWarn;
     }

@@ -26,6 +26,8 @@ export interface LoginResult {
   url: string | null;
 }
 
+export type StorageErrorKind = 'missing' | 'signed-out' | 'unavailable';
+
 export interface StorageProvider {
   createFolder(parentPath: string, name: string): Promise<void>;
   downloadFile(remotePath: string, destinationFolder: string): Promise<StoredFile>;
@@ -35,6 +37,12 @@ export interface StorageProvider {
   trashFolder(remotePath: string): Promise<void>;
   uploadFile(input: UploadFileInput): Promise<StoredFile>;
 
+  /**
+   * Says what kind of failure one of this provider's errors is: the file or folder isn't in storage, the person
+   * is signed out, or storage couldn't be reached (the answer when the provider can't tell). Without it, every
+   * failure counts as unavailable, so no file is ever reported deleted by mistake.
+   */
+  classifyError?(error: unknown): StorageErrorKind;
   /** Reports whether this machine is ready to use the provider (tooling installed, signed in, root reachable). */
   checkSetup?(remoteRoot: string): Promise<SetupStatus>;
   /** Starts the provider's interactive sign-in, if it has one. */

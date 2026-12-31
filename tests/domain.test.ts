@@ -75,8 +75,8 @@ updated: 2026-09-29
     contextTypes,
   );
   const fm = parseFrontmatter(updated);
-  assert.equal(fm.storage_folder, `${root}/Projects/Legal Ops`);
-  assert.equal(fm.remote_path, `${root}/Projects/Legal Ops/T1.pdf`);
+  assert.equal(fm.storage_folder, 'Projects/Legal Ops');
+  assert.equal(fm.remote_path, 'Projects/Legal Ops/T1.pdf');
   assert.equal(fm.context_type, 'Projects');
   assert.equal(fm.context_name, 'Legal Ops');
   assert.equal(fm.updated, '2026-09-30');
@@ -150,6 +150,6 @@ updated: 2026-09-29
     contextTypes,
   );
   const fm = parseFrontmatter(updated);
-  assert.equal(fm.proton_path, `${root}/Projects/Legal Ops/Legacy.pdf`);
+  assert.equal(fm.proton_path, 'Projects/Legal Ops/Legacy.pdf');
   assert.equal(fm.context_name, 'Legal Ops');
 });
